@@ -47,32 +47,57 @@ server.toolDef(addTodo, async (input) => {
   `onNotification`/`onProgress` handlers are registered.
 - `call(def, args)` — validate args → `tools/call` → reject on
   `isError` (`ClientToolError`) → validate `structuredContent ?? result`.
-- `callTool(name, args)` — the untyped escape hatch, returns
-  `CallToolResult`.
+- `callTool(name, args)` — the untyped escape hatch, returns the normalized
+  `CallToolResult` (`content`, `structuredContent`, `isError`, `_meta`).
+- `callToolRaw(name, args)` — returns the `tools/call` result record
+  untouched, preserving MCP extension fields for relays such as ACP.
 - `listTools`/`listResources`/`listPrompts`, `readResource(uri | def)`,
   `getPrompt(name | def, args)`, `ping`, `setLogLevel`.
 - `onNotification(h)` / `onProgress(h)` — progress notifications route to
   the progress handlers; everything else lands on `onNotification`.
+- `onServerRequest(h)` — answers server-initiated JSON-RPC requests (for
+  example `ping`, `roots/list`, `sampling/createMessage`, or
+  `elicitation/create`). Without a handler the transport answers standard
+  `ping` successfully and other methods with `-32601` rather than leaving
+  the server waiting.
 - `close()` / `Symbol.asyncDispose()` — try/finally, no `using`
-  (engines floor).
+  (engines floor). Streamable HTTP transports also send best-effort session
+  `DELETE` when the server issued a session id.
 
-JSON-RPC errors pass through as `JsonRpcError`; client-side schema
-rejections throw `ClientValidationError` (`code: "E_CLIENT_VALIDATION"`,
-issues serialized on `issuesJson`).
+JSON-RPC errors pass through as `JsonRpcError`; non-2xx HTTP endpoint
+failures throw `HttpTransportError` (a `JsonRpcError` subclass carrying
+`status`). Client-side schema rejections throw `ClientValidationError`
+(`code: "E_CLIENT_VALIDATION"`, issues serialized on `issuesJson`).
 
 ## Transports
 
 All three implement `ClientTransport` — subclass it to plug in a
 proprietary channel:
 
-- `FetchClientTransport` — `fetch` POST, streams `openEvents` through
-  `res.body.getReader()`. Node path.
+- `FetchClientTransport` — `fetch` POST, incremental SSE response decoding
+  through `res.body.getReader()` so reverse requests can be answered while
+  the response stream is still open. Node path.
 - `HttpClientTransport` — minimal HTTP/1.1 POST over `node:net` /
-  `node:tls` (`connection: close`, one socket per request) plus an
-  incremental SSE decoder. This is the ELF path — every construct lowers.
+  `node:tls` (`connection: close`, one socket per request) plus incremental
+  chunked/SSE decoding. This is the ELF path — every construct lowers.
 - `StdioClientTransport` — NDJSON over `node:child_process` spawn.
   Node-only (spawn lowers, but a child-process pipeline is meaningless
   in a self-contained ELF; kept out of the ELF smoke on purpose).
 
 `mcp-session-id` is captured from the first response and echoed on later
-requests as an opaque token.
+requests as an opaque token. After a successful initialize handshake the
+HTTP transports also echo the negotiated `mcp-protocol-version`. A `404`
+for that session clears the stale state, starts a new initialize session,
+and retries the rejected request once, as Streamable HTTP requires. Reverse
+requests arriving either on a POST's SSE response stream or on the
+standalone GET events stream are answered through the transport's reverse
+channel (another POST for HTTP, stdin for stdio).
+
+```ts
+client.onServerRequest(async (req) => {
+  if (req.method === "ping") {
+    return { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+  }
+  throw new JsonRpcError(-32601, "Method not found");
+});
+```

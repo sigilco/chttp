@@ -116,6 +116,9 @@ export interface CallToolResult {
   content: ContentBlock[];
   structuredContent?: { [k: string]: unknown };
   isError?: boolean;
+  // MCP's reserved metadata key. Extension fields beyond `_meta` remain
+  // available through Client.callToolRaw rather than this normalized shape.
+  _meta?: { [k: string]: unknown };
 }
 
 // The auto-wrap ladder a tool handler may return. Plain objects are wrapped
@@ -274,14 +277,18 @@ export interface Transport {
 export interface StreamableHttpOpts {
   // SSE endpoint base path, matched against the request path. Default "/mcp".
   endpoint?: string;
-  // Whether to accept SSE GET (?stream=progress) for progress-only clients.
+  // Whether to accept the standalone SSE GET stream for progress-only clients.
   // Default true. When false the transport only supports POST + progress
   // delivered to sessions opened on other connections.
   allowSseGet?: boolean;
-  // Session ID generator. Default: crypto.randomUUID(). v1 sets the
-  // Mcp-Session-Id header but does not track sessions (set-but-unused; see
-  // docs/streamable-http-coverage.md).
+  // Session ID generator. Default: crypto.randomUUID(). Initialize-created
+  // ids are tracked until the client terminates them with DELETE.
   sessionId?: () => string;
+  // Origin allowlist for DNS-rebinding protection. When provided, an Origin
+  // header must exactly match one entry; an empty array rejects every Origin.
+  // Default: requests without Origin pass, and http(s) Origins must be on
+  // localhost/127.0.0.1/[::1].
+  allowedOrigins?: string[];
   // Maximum request body size in bytes. Default 1048576 (1MB).
   maxBodyBytes?: number;
 }

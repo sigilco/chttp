@@ -44,7 +44,19 @@ server.resource("mcp://readme", async function (uri: string): Promise<unknown> {
   return { contents: [{ uri: uri, mimeType: "text/plain", text: "readme body" }] };
 });
 
-// One HTTP/1.1 request in, one JSON-RPC dispatch out. GET ?stream=progress
+function sseFrame(value: unknown): string {
+  return "data: " + JSON.stringify(value) + "\n\n";
+}
+
+function writeChunk(s: Socket, text: string): void {
+  const len = text.length.toString(16);
+  s.write(len + "\r\n" + text + "\r\n");
+}
+
+let pendingSock: Socket | null = null;
+let pendingReq: JsonRpcRequest | null = null;
+
+// One HTTP/1.1 request in, one JSON-RPC dispatch out. GET stream
 // answers a single SSE frame then closes — enough to prove the incremental
 // SSE decode path on the client.
 const dec = new TextDecoder();
@@ -86,6 +98,45 @@ const srv = createServer((s: Socket) => {
       return;
     }
     const payload = body.slice(0, len);
+    if (first.indexOf("DELETE ") === 0) {
+      s.write("HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+      s.end();
+      return;
+    }
+    let wire: { [k: string]: unknown } = {};
+    try {
+      wire = JSON.parse(payload) as { [k: string]: unknown };
+    } catch {
+      wire = {};
+    }
+    if (wire["method"] === "tools/call") {
+      const params = wire["params"] as { [k: string]: unknown };
+      if (params !== null && typeof params === "object" && params["name"] === "echo") {
+        pendingSock = s;
+        pendingReq = parseBody(payload);
+        s.write(
+          "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nmcp-session-id: sess-1\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+        );
+        writeChunk(s, sseFrame({ jsonrpc: "2.0", id: "reverse-1", method: "ping", params: {} }));
+        return;
+      }
+    }
+    if (wire["id"] === "reverse-1" && wire["method"] === undefined) {
+      s.write("HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+      s.end();
+      const target = pendingSock;
+      const original = pendingReq;
+      pendingSock = null;
+      pendingReq = null;
+      if (target !== null && original !== null) {
+        void server.handleRequest(original).then((finalRes) => {
+          writeChunk(target, sseFrame(finalRes));
+          target.write("0\r\n\r\n");
+          target.end();
+        });
+      }
+      return;
+    }
     void (async function (): Promise<void> {
       let status = 200;
       let out = "";
@@ -142,8 +193,13 @@ function runClient(port: number): void {
     });
     const client = new Client({ name: "elf-client", version: "0.1.0", transport: transport });
     let sawProgress = "";
+    let sawReverse = "";
     client.onProgress((n) => {
       sawProgress = n.method;
+    });
+    client.onServerRequest(async (n) => {
+      sawReverse = n.method;
+      return { jsonrpc: "2.0", id: n.id === undefined || n.id === null ? null : n.id, result: {} };
     });
     const init = await client.connect();
     console.log("server:", init.serverInfo.name);
@@ -151,6 +207,7 @@ function runClient(port: number): void {
 
     const out = await client.call(echoDef, { hi: 7 });
     console.log("call:", JSON.stringify(out));
+    console.log("reverse:", sawReverse);
 
     const contents = await client.readResource("mcp://readme");
     console.log("resource:", contents.length > 0 ? "contents" : "empty");

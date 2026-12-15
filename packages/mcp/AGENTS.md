@@ -24,3 +24,4 @@ Client authoring traps (learned while shipping `./client`):
 - **`AbortController`/`AbortSignal` class fields degrade to `unknown`** — store the cancel as a `() => void` field and close over the controller.
 - **Record-shape casts into named interfaces are SC2002** — rebuild `CallToolResult`-style outputs field-by-field instead of `(rec as CallToolResult)`.
 - **Notification POSTs return 202 with an empty body** — skip `JSON.parse` for id-less envelopes or the client dies on "Unexpected end of JSON input".
+- **Named-interface casts are runtime shape assertions under scriptc.** Classify inbound JSON-RPC values through `{[k: string]: unknown}` + explicit key/type checks first; casting an arbitrary response to `JsonRpcRequest` fails at runtime merely because `method` is absent.

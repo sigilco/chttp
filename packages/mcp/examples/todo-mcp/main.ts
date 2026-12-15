@@ -87,7 +87,7 @@ server.prompt(
 );
 
 // The route is host-agnostic: mount it on chttp, a fetch export, or an
-// undici/node server. Progress over SSE: GET /mcp?stream=progress.
+// undici/node server. Progress over SSE: GET /mcp.
 export const route = StreamableHttpTransport.route(server, { endpoint: "/mcp" });
 
 // Node host for local play (not part of the package surface):

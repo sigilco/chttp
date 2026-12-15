@@ -2,7 +2,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
 import { Server, progressNotification } from "../dist/esm/index.js";
 import {
   Client,
@@ -15,6 +14,7 @@ import {
   SseDecoder,
   decodeSseEvents,
   dechunk,
+  ChunkedDecoder,
   parseHttpResponse,
   parseHttpTarget,
   toolDef,
@@ -29,6 +29,7 @@ class MemTransport extends ClientTransport {
   sent = [];
   queue = [];
   eventsOpened = 0;
+  responses = [];
   push(res) {
     this.queue.push(res);
   }
@@ -36,6 +37,10 @@ class MemTransport extends ClientTransport {
     this.sent.push(req);
     const r = this.queue.shift() ?? { jsonrpc: "2.0", id: req.id ?? 0, result: {} };
     return Promise.resolve({ ...r, id: req.id ?? r.id });
+  }
+  respond(res) {
+    this.responses.push(res);
+    return Promise.resolve();
   }
   openEvents() {
     this.eventsOpened += 1;
@@ -95,6 +100,24 @@ test("callTool returns content/structuredContent/isError", async () => {
   assert.equal(res.isError, true);
 });
 
+test("callToolRaw preserves extension fields and callTool preserves _meta", async () => {
+  const t = new MemTransport();
+  t.push({ jsonrpc: "2.0", id: 1, result: initResult });
+  const c = new Client({ name: "t", version: "0", transport: t });
+  await c.connect();
+  const wireResult = {
+    content: [],
+    _meta: { trace: "abc" },
+    "x-acp-extension": { relay: true },
+  };
+  t.push({ jsonrpc: "2.0", id: 2, result: wireResult });
+  assert.deepEqual(await c.callToolRaw("x", {}), wireResult);
+  t.push({ jsonrpc: "2.0", id: 3, result: wireResult });
+  const normalized = await c.callTool("x", {});
+  assert.deepEqual(normalized._meta, { trace: "abc" });
+  assert.equal(normalized["x-acp-extension"], undefined);
+});
+
 test("JSON-RPC errors pass through as JsonRpcError", async () => {
   const t = new MemTransport();
   t.push({ jsonrpc: "2.0", id: 1, result: initResult });
@@ -125,6 +148,14 @@ test("listTools/listResources/listPrompts map result arrays", async () => {
   assert.equal((await c.listResources())[0].uri, "u://1");
   t.push({ jsonrpc: "2.0", id: 4, result: { prompts: [{ name: "p", arguments: [] }] } });
   assert.equal((await c.listPrompts())[0].name, "p");
+});
+
+test("unhandled server ping gets a result; unknown methods get Method not found", async () => {
+  const t = new MemTransport();
+  await t._answerServerRequest({ jsonrpc: "2.0", id: "p", method: "ping" }, 1000);
+  assert.deepEqual(t.responses[0], { jsonrpc: "2.0", id: "p", result: {} });
+  await t._answerServerRequest({ jsonrpc: "2.0", id: "x", method: "custom/unknown" }, 1000);
+  assert.equal(t.responses[1].error.code, -32601);
 });
 
 test("notification + progress handlers route, openEvents runs when subscribed", async () => {
@@ -214,6 +245,11 @@ test("parseHttpResponse reads status/headers/body + dechunk", () => {
     new TextDecoder().decode(dechunk(new TextEncoder().encode("2\r\nhi\r\n0\r\n\r\n"))),
     "hi",
   );
+  const incremental = new ChunkedDecoder();
+  assert.equal(incremental.feed(new TextEncoder().encode("5\r\nhe")).length, 0);
+  const parts = incremental.feed(new TextEncoder().encode("llo\r\n0\r\n\r\n"));
+  assert.equal(new TextDecoder().decode(parts[0]), "hello");
+  assert.equal(incremental.done(), true);
 });
 
 test("parseHttpTarget splits url into host/port/path/tls", () => {
@@ -227,12 +263,23 @@ test("parseHttpTarget splits url into host/port/path/tls", () => {
 
 async function withHttpServer(server, fn) {
   const srv = createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
     if (req.method === "GET") {
       const body = ["data: " + JSON.stringify(progressNotification("t", 1, 2, null)), "", ""].join(
         "\n",
       );
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(body);
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "transfer-encoding": "chunked",
+      });
+      res.write(body.slice(0, 9));
+      setTimeout(() => {
+        res.end(body.slice(9));
+      }, 10);
       return;
     }
     let buf = "";
@@ -287,13 +334,225 @@ for (const [label, make] of [
       assert.deepEqual(out.structuredContent, { echoed: { n: 5 } });
       const contents = await c.readResource("mcp://hi");
       assert.equal(contents[0].text, "hi");
-      await tr.openEvents(5000);
+      // connect() already opened the events stream because the progress
+      // handler was registered first.
       await new Promise((r) => setTimeout(r, 100));
       assert.equal(progress, 1);
       await c.close();
     });
   });
 }
+
+async function withInteractiveReverseServer(fn) {
+  const seen = [];
+  let pending = null;
+  const sse = (msg) => "data: " + JSON.stringify(msg) + "\n\n";
+  const srv = createServer((req, res) => {
+    if (req.method === "DELETE") {
+      seen.push({
+        method: "DELETE",
+        proto: req.headers["mcp-protocol-version"],
+        sid: req.headers["mcp-session-id"],
+      });
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    let buf = "";
+    req.on("data", (c) => (buf += c));
+    req.on("end", () => {
+      const msg = JSON.parse(buf);
+      seen.push({
+        method: req.method,
+        rpc: msg.method,
+        id: msg.id,
+        proto: req.headers["mcp-protocol-version"],
+        sid: req.headers["mcp-session-id"],
+      });
+      if (msg.method === "initialize") {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": "sess-reverse",
+        });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: initResult }));
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/call") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+        res.write(sse({ jsonrpc: "2.0", id: "srv-reverse-1", method: "ping", params: {} }));
+        pending = { res, id: msg.id };
+        return;
+      }
+      if (msg.id === "srv-reverse-1" && msg.result !== undefined) {
+        res.writeHead(202);
+        res.end();
+        if (pending !== null) {
+          pending.res.write(
+            sse({
+              jsonrpc: "2.0",
+              id: pending.id,
+              result: { content: [{ type: "text", text: "reverse-ok" }] },
+            }),
+          );
+          pending.res.end();
+          pending = null;
+        }
+        return;
+      }
+      res.writeHead(400);
+      res.end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/mcp`;
+  try {
+    await fn(url, seen);
+  } finally {
+    srv.close();
+  }
+}
+
+async function withExpiringSessionServer(fn) {
+  const seen = [];
+  let initializeCount = 0;
+  const srv = createServer((req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    let buf = "";
+    req.on("data", (c) => (buf += c));
+    req.on("end", () => {
+      const msg = JSON.parse(buf);
+      const sid = req.headers["mcp-session-id"];
+      seen.push({ rpc: msg.method, id: msg.id, sid });
+      if (msg.method === "initialize") {
+        initializeCount += 1;
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": "sid-" + initializeCount,
+        });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: initResult }));
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/call" && sid === "sid-1") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/call" && sid === "sid-2") {
+        res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sid-2" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { content: [{ type: "text", text: "recovered" }] },
+          }),
+        );
+        return;
+      }
+      res.writeHead(400);
+      res.end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/mcp`;
+  try {
+    await fn(url, seen);
+  } finally {
+    srv.close();
+  }
+}
+
+for (const [label, make] of [
+  ["fetch", (url) => new FetchClientTransport({ url })],
+  ["net/tls http", (url) => new HttpClientTransport({ url })],
+]) {
+  test(`HTTP 404 starts a new session and retries once over ${label}`, async () => {
+    await withExpiringSessionServer(async (url, seen) => {
+      const tr = make(url);
+      const c = new Client({ name: "recover-e2e", version: "0", transport: tr });
+      await c.connect();
+      const out = await c.callTool("x", {});
+      assert.equal(out.content[0].text, "recovered");
+      await c.close();
+      assert.equal(seen.filter((x) => x.rpc === "initialize").length, 2);
+      assert.equal(seen.filter((x) => x.rpc === "tools/call").length, 2);
+      assert.equal(seen.filter((x) => x.rpc === "tools/call")[1].sid, "sid-2");
+    });
+  });
+}
+
+for (const [label, make] of [
+  ["fetch", (url) => new FetchClientTransport({ url })],
+  ["net/tls http", (url) => new HttpClientTransport({ url })],
+]) {
+  test(`interactive server-initiated requests over ${label}`, async () => {
+    await withInteractiveReverseServer(async (url, seen) => {
+      const tr = make(url);
+      const c = new Client({ name: "reverse-e2e", version: "0", transport: tr });
+      c.onServerRequest(async (req) => {
+        assert.equal(req.method, "ping");
+        return { jsonrpc: "2.0", id: req.id, result: {} };
+      });
+      await c.connect();
+      const out = await c.callTool("needs-client", {});
+      assert.equal(out.content[0].text, "reverse-ok");
+      await c.close();
+      const toolPost = seen.find((x) => x.rpc === "tools/call");
+      const reversePost = seen.find((x) => x.id === "srv-reverse-1" && !x.rpc);
+      const deletePost = seen.find((x) => x.method === "DELETE");
+      assert.equal(toolPost.proto, "2025-06-18");
+      assert.equal(toolPost.sid, "sess-reverse");
+      assert.equal(reversePost.proto, "2025-06-18");
+      assert.equal(reversePost.sid, "sess-reverse");
+      assert.equal(deletePost.proto, "2025-06-18");
+      assert.equal(deletePost.sid, "sess-reverse");
+    });
+  });
+}
+
+test("stdio transport answers server-initiated requests", async () => {
+  const script = `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (l) => {
+  const req = JSON.parse(l);
+  if (req.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: {
+      protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stdio-rev", version: "1" } } }) + "\\n");
+  } else if (req.method === "tools/call") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: "srv-1", method: "ping", params: {} }) + "\\n");
+  } else if (req.id === "srv-1") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 2, result: {
+      content: [{ type: "text", text: "stdio-reverse-ok" }] } }) + "\\n");
+  }
+});`;
+  const tr = new StdioClientTransport({
+    command: process.execPath,
+    args: ["--input-type=module", "-e", script],
+  });
+  const c = new Client({ name: "stdio-rev-c", version: "0", transport: tr });
+  c.onServerRequest(async (req) => ({ jsonrpc: "2.0", id: req.id, result: {} }));
+  try {
+    await c.connect();
+    const out = await c.callTool("x", {});
+    assert.equal(out.content[0].text, "stdio-reverse-ok");
+  } finally {
+    await c.close();
+  }
+});
 
 test("stdio transport round-trips through a spawned node server", async () => {
   const script = `

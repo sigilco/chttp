@@ -10,7 +10,7 @@ curl -X POST :8787/mcp -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_todo","arguments":{"text":"ship mcp"}}}'
 
 # progress stream while slow_task runs
-curl -N ':8787/mcp?stream=progress'
+curl -N ':8787/mcp'
 ```
 
 `main.ts` exports `server` and `route` — wire `route` into any host that accepts `(Request) => Promise<Response>` (chttp route, `export default { fetch }`, undici adapter, scriptc `fetchShim` app). A stdio variant lives at [`examples/integrations/mcp-stdio/`](../../../examples/integrations/mcp-stdio/).

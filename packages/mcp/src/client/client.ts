@@ -36,6 +36,7 @@ import {
   type PromptInfo,
   type ResourceDef,
   type ResourceInfo,
+  type ServerRequestHandler,
   type ToolDef,
   type ToolInfo,
 } from "./types.ts";
@@ -52,6 +53,14 @@ function strField(o: { [k: string]: unknown }, k: string): string | null {
 
 function strOr(v: string | null, d: string): string {
   return v === null ? d : v;
+}
+
+function httpStatus(err: unknown): number | null {
+  if (!isRecord(err)) {
+    return null;
+  }
+  const status = (err as { [k: string]: unknown })["status"];
+  return typeof status === "number" ? status : null;
 }
 
 async function validateOrThrow(
@@ -106,14 +115,21 @@ export class Client implements AsyncDisposable {
 
   // initialize + notifications/initialized + optional events stream.
   async connect(): Promise<InitializeResult> {
-    const res = await this._request("initialize", {
+    return this._handshake();
+  }
+
+  async _handshake(): Promise<InitializeResult> {
+    const res = await this._sendRequest("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: JSON.parse(this._capsJson),
       clientInfo: { name: this._name, version: this._version },
     });
     this._init = this._readInit(res);
+    if (this._init.protocolVersion.length > 0) {
+      this._transport.setProtocolVersion(this._init.protocolVersion);
+    }
     this._connected = true;
-    this._notify("notifications/initialized", {});
+    await this._notify("notifications/initialized", {});
     if (this._progressHandlers.length > 0 || this._notifHandlers.length > 0) {
       await this._transport.openEvents(this._timeoutMs);
     }
@@ -152,8 +168,24 @@ export class Client implements AsyncDisposable {
   }
 
   // One request/response. Error envelopes surface as JsonRpcError — a
-  // passthrough, not a translation.
+  // passthrough, not a translation. HTTP 404 means the logical session is
+  // gone: Streamable HTTP requires starting a new initialize session before
+  // continuing, then the failed request can safely be retried once because
+  // the server rejected it before dispatch.
   async _request(method: string, params: { [k: string]: unknown }): Promise<unknown> {
+    try {
+      return await this._sendRequest(method, params);
+    } catch (e) {
+      if (method !== "initialize" && this._connected && httpStatus(e) === 404) {
+        this._transport.clearSession();
+        await this._handshake();
+        return this._sendRequest(method, params);
+      }
+      throw e;
+    }
+  }
+
+  async _sendRequest(method: string, params: { [k: string]: unknown }): Promise<unknown> {
     const req: JsonRpcRequest = {
       jsonrpc: "2.0",
       id: this._newId(),
@@ -172,15 +204,26 @@ export class Client implements AsyncDisposable {
     }
   }
 
-  _notify(method: string, params: { [k: string]: unknown }): void {
+  _notify(method: string, params: { [k: string]: unknown }): Promise<JsonRpcResponse> {
     const req: JsonRpcRequest = { jsonrpc: "2.0", method: method, params: params };
-    void this._transport.request(req, this._timeoutMs);
+    return this._transport.request(req, this._timeoutMs);
   }
 
   // ---------- typed calls ----------
 
-  // Raw tools/call: returns the envelope's CallToolResult untouched
-  // (isError included). `call` is the validating variant.
+  // Raw tools/call result without rebuilding the record. MCP permits
+  // result-level `_meta` and extension fields; relays such as ACP must
+  // preserve them verbatim. `callTool` below is the normalized typed shape.
+  async callToolRaw(name: string, args?: { [k: string]: unknown }): Promise<unknown> {
+    return this._request("tools/call", {
+      name: name,
+      arguments: args === undefined ? {} : args,
+    });
+  }
+
+  // Raw tools/call: returns the envelope's CallToolResult normalized to the
+  // specified fields (isError included). Use callToolRaw when relaying.
+  // `call` is the validating variant.
   async callTool(name: string, args?: { [k: string]: unknown }): Promise<CallToolResult> {
     const res = await this._request("tools/call", {
       name: name,
@@ -201,6 +244,9 @@ export class Client implements AsyncDisposable {
     }
     if (o["isError"] === true) {
       out.isError = true;
+    }
+    if (isRecord(o["_meta"])) {
+      out._meta = o["_meta"] as { [k: string]: unknown };
     }
     return out;
   }
@@ -361,7 +407,15 @@ export class Client implements AsyncDisposable {
     await this._request("logging/setLevel", { level: level });
   }
 
-  // ---------- notification hooks ----------
+  // ---------- notification and reverse-request hooks ----------
+
+  // Handles server-initiated JSON-RPC requests (for example ping,
+  // roots/list, sampling/createMessage, or elicitation/create). One handler
+  // dispatches by method; without one the transport answers ping and Method not found otherwise.
+  onServerRequest(h: ServerRequestHandler): this {
+    this._transport.setOnServerRequest(h);
+    return this;
+  }
 
   // Every inbound notification (any method).
   onNotification(h: NotificationHandler): this {

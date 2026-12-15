@@ -1,22 +1,34 @@
 // HttpClientTransport — Streamable-HTTP client over the minimal socket
-// HTTP/1.1 stack in sock.ts. The same code runs under Node and inside a
-// scriptc-compiled ELF (verified: net server/client, TextDecoder, spawn,
-// fetch all lower and run on 0.3.3).
+// HTTP/1.1 stack in sock.ts. The same code is authored for Node and the
+// scriptc-compiled ELF path.
 //
-// v1 shape, deliberately lean: one socket per request
-// (`Connection: close`), mcp-session-id captured from response headers and
-// echoed on later requests, SSE POST bodies decoded in full, a dedicated
-// GET ?stream=progress socket for notifications when handlers are
-// registered. No keep-alive, no resumability.
+// One socket per request (`Connection: close`). Unlike a read-to-EOF client,
+// SSE POST responses are decoded incrementally so server-initiated requests
+// can be answered before the final response envelope arrives.
 
 import { Socket } from "node:net";
 import type { JsonRpcRequest, JsonRpcResponse, RequestId } from "../types.ts";
 import { JsonRpcError, PARSE_ERROR } from "../errors.ts";
-import { SseDecoder, decodeSseEvents } from "./sse.ts";
-import { connectTarget, httpPost, parseHttpTarget, type HttpTarget } from "./sock.ts";
-import { ClientTransport, type NotificationHandler } from "./types.ts";
+import { HttpTransportError } from "./errors.ts";
+import { SseDecoder, decodeSseEvents, type SseEvent } from "./sse.ts";
+import {
+  ChunkedDecoder,
+  connectTarget,
+  httpRequest,
+  parseHttpTarget,
+  type HttpTarget,
+} from "./sock.ts";
+import {
+  ClientTransport,
+  notificationFromMessage,
+  responseFromMessage,
+  serverRequestFromMessage,
+  type NotificationHandler,
+} from "./types.ts";
 
 const SESSION_HEADER = "mcp-session-id";
+const PROTOCOL_HEADER = "mcp-protocol-version";
+const HEAD_END = new Uint8Array([13, 10, 13, 10]);
 
 export interface HttpClientOpts {
   // Endpoint URL, e.g. "http://localhost:8080/mcp". May include a path.
@@ -28,9 +40,68 @@ export interface HttpClientOpts {
   headers?: { [k: string]: string };
 }
 
-// Parses a response envelope out of a JSON or SSE body. For SSE, every
-// parsed message is routed through `onNote`; the one matching `wantId`
-// becomes the return value (null when the body only carried notifications).
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+function indexOfSeq(buf: Uint8Array, seq: Uint8Array): number {
+  for (let i = 0; i + seq.length <= buf.length; i++) {
+    let hit = true;
+    for (let j = 0; j < seq.length; j++) {
+      if (buf[i + j] !== seq[j]) {
+        hit = false;
+        break;
+      }
+    }
+    if (hit) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function errorFromUnknown(err: unknown): Error {
+  if (typeof err === "object" && err !== null) {
+    const o = err as { [k: string]: unknown };
+    if (typeof o["message"] === "string") {
+      return new Error(o["message"] as string);
+    }
+  }
+  return new Error(String(err));
+}
+
+interface ParsedHead {
+  status: number;
+  headers: { [k: string]: unknown };
+}
+
+function parseHead(bytes: Uint8Array): ParsedHead {
+  const dec = new TextDecoder();
+  const lines = dec.decode(bytes).split("\r\n");
+  const statusLine = lines[0];
+  let status = 0;
+  const sp = statusLine.indexOf(" ");
+  if (sp >= 0) {
+    const sp2 = statusLine.indexOf(" ", sp + 1);
+    const code = sp2 < 0 ? statusLine.slice(sp + 1) : statusLine.slice(sp + 1, sp2);
+    status = Number(code);
+  }
+  const headers: { [k: string]: unknown } = {};
+  for (let i = 1; i < lines.length; i++) {
+    const c = lines[i].indexOf(":");
+    if (c > 0) {
+      headers[lines[i].slice(0, c).toLowerCase().trim()] = lines[i].slice(c + 1).trim();
+    }
+  }
+  return { status: status, headers: headers };
+}
+
+// Parses a response envelope out of a complete JSON or SSE body. Kept as a
+// pure helper for tests and custom integrations; the transport itself uses
+// incremental SSE decoding so reverse requests do not deadlock.
 export function responseFromBody(
   contentType: string,
   body: string,
@@ -47,11 +118,14 @@ export function responseFromBody(
       } catch {
         continue;
       }
-      const env = msg as JsonRpcResponse;
-      if (env !== null && typeof env === "object" && env.id === wantId) {
+      const env = responseFromMessage(msg, wantId);
+      if (env !== null) {
         found = env;
-      } else if (onNote !== null) {
-        onNote(msg as JsonRpcRequest);
+      } else {
+        const note = notificationFromMessage(msg);
+        if (note !== null && onNote !== null) {
+          onNote(note);
+        }
       }
     }
     return found;
@@ -60,81 +134,467 @@ export function responseFromBody(
   if (trimmed.length === 0) {
     return null;
   }
-  return JSON.parse(trimmed) as JsonRpcResponse;
+  return responseFromMessage(JSON.parse(trimmed), wantId);
+}
+
+// One streaming POST exchange. The class keeps response state out of loose
+// function-bearing records and lets socket callbacks feed the SSE decoder as
+// bytes arrive.
+class StreamingPost {
+  _transport: HttpClientTransport;
+  _target: HttpTarget;
+  _path: string;
+  _body: string;
+  _headers: { [k: string]: string };
+  _timeoutMs: number;
+  _rejectUnauthorized: boolean;
+  _wantResponse: boolean;
+  _wantId: RequestId | null;
+
+  _sock: Socket | null;
+  _settled: boolean;
+  _resolve: ((r: JsonRpcResponse) => void) | null;
+  _reject: ((e: Error) => void) | null;
+  _clearTimer: (() => void) | null;
+  _headBuf: Uint8Array;
+  _headDone: boolean;
+  _status: number;
+  _headersOut: { [k: string]: unknown };
+  _chunked: boolean;
+  _chunker: ChunkedDecoder;
+  _sse: SseDecoder;
+  _dec: TextDecoder;
+  _jsonBody: string;
+  _found: JsonRpcResponse | null;
+
+  constructor(
+    transport: HttpClientTransport,
+    target: HttpTarget,
+    path: string,
+    body: string,
+    headers: { [k: string]: string },
+    timeoutMs: number,
+    rejectUnauthorized: boolean,
+    wantResponse: boolean,
+    wantId: RequestId | null,
+  ) {
+    this._transport = transport;
+    this._target = target;
+    this._path = path;
+    this._body = body;
+    this._headers = headers;
+    this._timeoutMs = timeoutMs;
+    this._rejectUnauthorized = rejectUnauthorized;
+    this._wantResponse = wantResponse;
+    this._wantId = wantId;
+    this._sock = null;
+    this._settled = false;
+    this._resolve = null;
+    this._reject = null;
+    this._clearTimer = null;
+    this._headBuf = new Uint8Array(0);
+    this._headDone = false;
+    this._status = 0;
+    this._headersOut = {};
+    this._chunked = false;
+    this._chunker = new ChunkedDecoder();
+    this._sse = new SseDecoder();
+    this._dec = new TextDecoder();
+    this._jsonBody = "";
+    this._found = null;
+  }
+
+  run(): Promise<JsonRpcResponse> {
+    return new Promise<JsonRpcResponse>((resolve, reject) => {
+      this._resolve = resolve;
+      this._reject = reject;
+      const timer = setTimeout(() => {
+        this._fail(new JsonRpcError(PARSE_ERROR, "socket read timed out"));
+      }, this._timeoutMs);
+      this._clearTimer = function (): void {
+        clearTimeout(timer);
+      };
+      connectTarget(this._target, this._timeoutMs, this._rejectUnauthorized)
+        .then((sock: Socket) => {
+          if (this._settled) {
+            sock.destroy();
+            return;
+          }
+          this._sock = sock;
+          sock.on("data", (chunk: Uint8Array) => {
+            try {
+              this._feed(chunk);
+            } catch (e) {
+              this._fail(errorFromUnknown(e));
+            }
+          });
+          sock.on("error", (e: Error) => {
+            this._fail(e);
+          });
+          sock.on("close", () => {
+            this._closed();
+          });
+          this._writeRequest();
+        })
+        .catch((e) => {
+          this._fail(errorFromUnknown(e));
+        });
+    });
+  }
+
+  _writeRequest(): void {
+    if (this._sock === null) {
+      return;
+    }
+    const enc = new TextEncoder();
+    const payload = enc.encode(this._body);
+    let head =
+      "POST " +
+      this._path +
+      " HTTP/1.1\r\nHost: " +
+      this._target.host +
+      ":" +
+      String(this._target.port) +
+      "\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: " +
+      String(payload.length) +
+      "\r\nconnection: close\r\n";
+    const keys = Object.keys(this._headers);
+    for (let i = 0; i < keys.length; i++) {
+      head += keys[i] + ": " + this._headers[keys[i]] + "\r\n";
+    }
+    head += "\r\n";
+    const headBytes = enc.encode(head);
+    const out = new Uint8Array(headBytes.length + payload.length);
+    out.set(headBytes, 0);
+    out.set(payload, headBytes.length);
+    this._sock.write(out);
+  }
+
+  _feed(chunk: Uint8Array): void {
+    if (this._settled) {
+      return;
+    }
+    if (!this._headDone) {
+      this._headBuf = concatBytes(this._headBuf, chunk);
+      const idx = indexOfSeq(this._headBuf, HEAD_END);
+      if (idx < 0) {
+        return;
+      }
+      const head = parseHead(this._headBuf.slice(0, idx));
+      const rest = this._headBuf.slice(idx + 4);
+      this._headBuf = new Uint8Array(0);
+      this._headDone = true;
+      this._status = head.status;
+      this._headersOut = head.headers;
+      this._transport._captureSession(head.headers);
+      if (this._status >= 400) {
+        this._fail(
+          new HttpTransportError(this._status, "MCP endpoint responded with HTTP " + this._status),
+        );
+        return;
+      }
+      const te = head.headers["transfer-encoding"];
+      this._chunked = typeof te === "string" && te.toLowerCase().indexOf("chunked") >= 0;
+      if (!this._wantResponse) {
+        this._succeed({ jsonrpc: "2.0", id: "", result: {} });
+        return;
+      }
+      if (rest.length > 0) {
+        this._bodyBytes(rest);
+      }
+      return;
+    }
+    this._bodyBytes(chunk);
+  }
+
+  _bodyBytes(bytes: Uint8Array): void {
+    if (!this._wantResponse || this._settled) {
+      return;
+    }
+    const pieces: Uint8Array[] = [];
+    if (this._chunked) {
+      const decoded = this._chunker.feed(bytes);
+      for (let i = 0; i < decoded.length; i++) {
+        pieces.push(decoded[i]);
+      }
+    } else {
+      pieces.push(bytes);
+    }
+    const ct = this._headersOut["content-type"];
+    const isSse = typeof ct === "string" && ct.indexOf("text/event-stream") >= 0;
+    for (let i = 0; i < pieces.length; i++) {
+      const text = this._dec.decode(pieces[i], { stream: true });
+      if (isSse) {
+        const events = this._sse.feed(text);
+        void this._processEvents(events).catch((e) => {
+          this._fail(errorFromUnknown(e));
+        });
+      } else {
+        this._jsonBody += text;
+      }
+    }
+  }
+
+  async _processEvents(events: SseEvent[]): Promise<void> {
+    if (this._wantId === null) {
+      return;
+    }
+    for (let i = 0; i < events.length; i++) {
+      const routed = await this._transport._routeEventData(
+        events[i].data,
+        this._timeoutMs,
+        this._wantId,
+      );
+      if (routed !== null) {
+        this._found = routed;
+        this._succeed(routed);
+        return;
+      }
+    }
+  }
+
+  _closed(): void {
+    if (this._settled) {
+      return;
+    }
+    if (!this._wantResponse) {
+      this._succeed({ jsonrpc: "2.0", id: "", result: {} });
+      return;
+    }
+    if (!this._headDone) {
+      this._fail(new JsonRpcError(PARSE_ERROR, "socket closed before response headers"));
+      return;
+    }
+    const tailText = this._dec.decode();
+    const ct = this._headersOut["content-type"];
+    const isSse = typeof ct === "string" && ct.indexOf("text/event-stream") >= 0;
+    if (isSse) {
+      if (tailText.length > 0) {
+        this._sse.feed(tailText);
+      }
+      const tail = this._sse.end();
+      void this._processEvents(tail)
+        .then(() => {
+          if (this._found !== null) {
+            this._succeed(this._found);
+          } else {
+            this._fail(new JsonRpcError(PARSE_ERROR, "no response envelope in SSE reply"));
+          }
+        })
+        .catch((e) => {
+          this._fail(errorFromUnknown(e));
+        });
+      return;
+    }
+    if (tailText.length > 0) {
+      this._jsonBody += tailText;
+    }
+    const trimmed = this._jsonBody.trim();
+    if (trimmed.length === 0) {
+      this._fail(
+        new JsonRpcError(
+          PARSE_ERROR,
+          "no response envelope in HTTP " + String(this._status) + " reply",
+        ),
+      );
+      return;
+    }
+    try {
+      const env = responseFromMessage(JSON.parse(trimmed), this._wantId);
+      if (env === null) {
+        this._fail(new JsonRpcError(PARSE_ERROR, "response id mismatch"));
+        return;
+      }
+      this._succeed(env);
+    } catch (e) {
+      this._fail(errorFromUnknown(e));
+    }
+  }
+
+  _finishOpen(): void {
+    if (this._clearTimer !== null) {
+      this._clearTimer();
+      this._clearTimer = null;
+    }
+    if (this._sock !== null) {
+      this._sock.destroy();
+      this._sock = null;
+    }
+  }
+
+  _succeed(res: JsonRpcResponse): void {
+    if (this._settled) {
+      return;
+    }
+    this._settled = true;
+    const resolve = this._resolve;
+    this._finishOpen();
+    if (resolve !== null) {
+      resolve(res);
+    }
+  }
+
+  _fail(e: Error): void {
+    if (this._settled) {
+      return;
+    }
+    this._settled = true;
+    const reject = this._reject;
+    this._finishOpen();
+    if (reject !== null) {
+      reject(e);
+    }
+  }
 }
 
 export class HttpClientTransport extends ClientTransport {
   _target: HttpTarget;
   _baseHeaders: { [k: string]: string };
   _sessionId: string | null;
+  _protocolVersion: string | null;
   _rejectUnauthorized: boolean;
 
   _eventsSock: Socket | null;
   _eventsOpen: boolean;
-  _dec: TextDecoder;
 
   constructor(opts: HttpClientOpts) {
     super();
     this._target = parseHttpTarget(opts.url);
     this._baseHeaders = opts.headers === undefined || opts.headers === null ? {} : opts.headers;
     this._sessionId = null;
+    this._protocolVersion = null;
     this._rejectUnauthorized =
       opts.rejectUnauthorized === undefined ? true : opts.rejectUnauthorized;
     this._eventsSock = null;
     this._eventsOpen = false;
-    this._dec = new TextDecoder();
   }
 
   sessionId(): string | null {
     return this._sessionId;
   }
 
-  // Overrides must be non-async (async overrides hit the vtable fence,
-  // SC1090); the work lives in the async _post delegate.
-  request(req: JsonRpcRequest, timeoutMs: number): Promise<JsonRpcResponse> {
-    return this._post(req, timeoutMs);
+  setProtocolVersion(version: string): void {
+    this._protocolVersion = version;
   }
 
-  async _post(req: JsonRpcRequest, timeoutMs: number): Promise<JsonRpcResponse> {
+  clearSession(): void {
+    this._sessionId = null;
+    this._protocolVersion = null;
+    this._eventsOpen = false;
+    if (this._eventsSock !== null) {
+      this._eventsSock.destroy();
+      this._eventsSock = null;
+    }
+  }
+
+  _captureSession(headers: { [k: string]: unknown }): void {
+    const sid = headers[SESSION_HEADER];
+    if (typeof sid === "string" && sid.length > 0) {
+      this._sessionId = sid;
+    }
+  }
+
+  _writeHeaders(): { [k: string]: string } {
     const headers: { [k: string]: string } = {};
-    for (const k in this._baseHeaders) {
-      headers[k] = this._baseHeaders[k];
+    const keys = Object.keys(this._baseHeaders);
+    for (let i = 0; i < keys.length; i++) {
+      headers[keys[i]] = this._baseHeaders[keys[i]];
     }
     if (this._sessionId !== null) {
       headers[SESSION_HEADER] = this._sessionId;
     }
-    const res = await httpPost(
+    if (this._protocolVersion !== null) {
+      headers[PROTOCOL_HEADER] = this._protocolVersion;
+    }
+    return headers;
+  }
+
+  // Overrides must be non-async (async overrides hit the vtable fence,
+  // SC1090); the work lives in the streaming exchange.
+  request(req: JsonRpcRequest, timeoutMs: number): Promise<JsonRpcResponse> {
+    const wantResponse = req.id !== undefined && req.id !== null;
+    const wantId: RequestId | null = wantResponse && req.id !== undefined ? req.id : null;
+    const post = new StreamingPost(
+      this,
       this._target,
       this._target.path,
       JSON.stringify(req),
-      headers,
+      this._writeHeaders(),
       timeoutMs,
       this._rejectUnauthorized,
+      wantResponse,
+      wantId,
     );
-    const sid = res.headers[SESSION_HEADER];
-    if (typeof sid === "string" && sid.length > 0) {
-      this._sessionId = sid;
-    }
-    // Notifications answer 202 with no envelope — skip the body parse so
-    // an empty payload isn't fed to JSON.parse.
-    if (req.id === undefined || req.id === null) {
-      return { jsonrpc: "2.0", id: "", result: {} };
-    }
-    const ctv = res.headers["content-type"];
-    const ctype = typeof ctv === "string" ? ctv : "";
-    const found = responseFromBody(ctype, res.body, req.id, this._note);
-    if (found === null) {
-      throw new JsonRpcError(
-        PARSE_ERROR,
-        "no response envelope in " + String(res.status) + " reply",
-      );
-    }
-    return found;
+    return post.run();
   }
 
-  // Long-lived GET ?stream=progress: a second socket feeding an
-  // incremental SSE decoder; each `data:` payload parses as a JSON-RPC
-  // message routed to the notification handler.
+  respond(res: JsonRpcResponse, timeoutMs: number): Promise<void> {
+    return this._respond(res, timeoutMs);
+  }
+
+  async _respond(res: JsonRpcResponse, timeoutMs: number): Promise<void> {
+    const post = new StreamingPost(
+      this,
+      this._target,
+      this._target.path,
+      JSON.stringify(res),
+      this._writeHeaders(),
+      timeoutMs,
+      this._rejectUnauthorized,
+      false,
+      null,
+    );
+    await post.run();
+  }
+
+  // Routes one SSE data payload shared by POST response streams and the GET
+  // events stream. Matching responses return; other traffic is handled here.
+  async _routeEventData(
+    data: string,
+    timeoutMs: number,
+    wantId: RequestId,
+  ): Promise<JsonRpcResponse | null> {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(data);
+    } catch {
+      return null;
+    }
+    const serverReq = serverRequestFromMessage(msg);
+    if (serverReq !== null) {
+      await this._answerServerRequest(serverReq, timeoutMs);
+      return null;
+    }
+    const note = notificationFromMessage(msg);
+    if (note !== null) {
+      this.emitNote(note);
+      return null;
+    }
+    return responseFromMessage(msg, wantId);
+  }
+
+  async _routeStreamEvents(events: SseEvent[], timeoutMs: number): Promise<void> {
+    for (let i = 0; i < events.length; i++) {
+      let msg: unknown;
+      try {
+        msg = JSON.parse(events[i].data);
+      } catch {
+        continue;
+      }
+      const serverReq = serverRequestFromMessage(msg);
+      if (serverReq !== null) {
+        await this._answerServerRequest(serverReq, timeoutMs);
+        continue;
+      }
+      const note = notificationFromMessage(msg);
+      if (note !== null) {
+        this.emitNote(note);
+      }
+    }
+  }
+
+  // Long-lived standalone GET stream: a second socket feeding an
+  // incremental SSE decoder.
   openEvents(timeoutMs: number): Promise<void> {
     return this._openEvents(timeoutMs);
   }
@@ -144,77 +604,104 @@ export class HttpClientTransport extends ClientTransport {
       return;
     }
     this._eventsOpen = true;
-    const sock = await connectTarget(this._target, timeoutMs, this._rejectUnauthorized);
+    let sock: Socket;
+    try {
+      sock = await connectTarget(this._target, timeoutMs, this._rejectUnauthorized);
+    } catch (e) {
+      this._eventsOpen = false;
+      throw e;
+    }
     this._eventsSock = sock;
     const enc = new TextEncoder();
     let head =
       "GET " +
       this._target.path +
-      (this._target.path.indexOf("?") >= 0 ? "&" : "?") +
-      "stream=progress HTTP/1.1\r\nHost: " +
+      " HTTP/1.1\r\nHost: " +
       this._target.host +
       ":" +
       String(this._target.port) +
       "\r\naccept: text/event-stream\r\n";
-    if (this._sessionId !== null) {
-      head += SESSION_HEADER + ": " + this._sessionId + "\r\n";
-    }
-    for (const k in this._baseHeaders) {
-      head += k + ": " + this._baseHeaders[k] + "\r\n";
+    const extra = this._writeHeaders();
+    const keys = Object.keys(extra);
+    for (let i = 0; i < keys.length; i++) {
+      head += keys[i] + ": " + extra[keys[i]] + "\r\n";
     }
     head += "\r\n";
     sock.write(enc.encode(head));
 
-    // The response has a header block before frames; buffer until the
-    // \r\n\r\n boundary, then feed the remainder to the SSE decoder.
     const sse = new SseDecoder();
-    const dec = this._dec;
-    let headBuf = "";
+    const bodyDec = new TextDecoder();
+    const chunker = new ChunkedDecoder();
+    let headBuf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
     let headDone = false;
+    let chunked = false;
+    const feedSseText = (text: string): void => {
+      if (text.length > 0) {
+        void this._routeStreamEvents(sse.feed(text), timeoutMs).catch(() => undefined);
+      }
+    };
+    const feedBodyBytes = (bytes: Uint8Array): void => {
+      if (chunked) {
+        const pieces = chunker.feed(bytes);
+        for (let i = 0; i < pieces.length; i++) {
+          feedSseText(bodyDec.decode(pieces[i], { stream: true }));
+        }
+      } else {
+        feedSseText(bodyDec.decode(bytes, { stream: true }));
+      }
+    };
     sock.on("data", (chunk: Uint8Array) => {
-      const text = dec.decode(chunk);
       if (!headDone) {
-        headBuf += text;
-        const idx = headBuf.indexOf("\r\n\r\n");
+        headBuf = concatBytes(headBuf, chunk);
+        const idx = indexOfSeq(headBuf, HEAD_END);
         if (idx < 0) {
           return;
         }
-        headDone = true;
+        const head = parseHead(headBuf.slice(0, idx));
         const rest = headBuf.slice(idx + 4);
-        headBuf = "";
+        headBuf = new Uint8Array(0);
+        headDone = true;
+        const te = head.headers["transfer-encoding"];
+        chunked = typeof te === "string" && te.toLowerCase().indexOf("chunked") >= 0;
         if (rest.length > 0) {
-          this._routeEvents(sse.feed(rest));
+          feedBodyBytes(rest);
         }
         return;
       }
-      this._routeEvents(sse.feed(text));
+      feedBodyBytes(chunk);
     });
     sock.on("close", () => {
       this._eventsOpen = false;
-      this._routeEvents(sse.end());
+      feedSseText(bodyDec.decode());
+      void this._routeStreamEvents(sse.end(), timeoutMs).catch(() => undefined);
     });
   }
 
-  _routeEvents(events: { event: string | null; data: string; id: string | null }[]): void {
-    if (this._note === null) {
-      return;
-    }
-    for (let i = 0; i < events.length; i++) {
-      try {
-        const msg = JSON.parse(events[i].data) as JsonRpcRequest;
-        this.emitNote(msg);
-      } catch {
-        // Non-JSON payloads are not MCP traffic; skip.
-      }
-    }
+  close(): Promise<void> {
+    return this._close();
   }
 
-  close(): Promise<void> {
+  async _close(): Promise<void> {
     this._eventsOpen = false;
     if (this._eventsSock !== null) {
       this._eventsSock.destroy();
       this._eventsSock = null;
     }
-    return Promise.resolve();
+    if (this._sessionId !== null) {
+      try {
+        await httpRequest(
+          this._target,
+          "DELETE",
+          this._target.path,
+          null,
+          this._writeHeaders(),
+          5000,
+          this._rejectUnauthorized,
+        );
+      } catch {
+        // Session termination is best-effort; servers may answer 405.
+      }
+      this._sessionId = null;
+    }
   }
 }

@@ -189,7 +189,7 @@ export async function main(): Promise<string> {
   const routeHandler = StreamableHttpTransport.route(server);
   const rpcRes = await t.handleRequest(parseBody(reqs[1]));
   void rpcRes;
-  const webReq = new Request("http://localhost/mcp?stream=progress", { method: "GET" });
+  const webReq = new Request("http://localhost/mcp", { method: "GET" });
   const sseRes = await routeHandler(webReq);
   void sseRes;
   const postReq = new Request("http://localhost/mcp", {

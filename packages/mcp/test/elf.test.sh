@@ -66,6 +66,8 @@ printf '%s\n' "$res" | grep -q 'session: sess-1' \
   || fail "session header: $res"
 printf '%s\n' "$res" | grep -q 'call: {"structured":{"hi":7}}' \
   || fail "call: $res"
+printf '%s\n' "$res" | grep -q 'reverse: ping' \
+  || fail "server-initiated reverse request: $res"
 printf '%s\n' "$res" | grep -q 'resource: contents' \
   || fail "resource: $res"
 printf '%s\n' "$res" | grep -q 'tools: 1' \

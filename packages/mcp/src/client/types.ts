@@ -6,6 +6,7 @@
 // InferInput/InferOutput, and the same descriptors can drive server-side
 // registration (`tool(server, def, handler)`).
 
+import { INTERNAL_ERROR, METHOD_NOT_FOUND } from "../errors.ts";
 import type {
   CallToolResult,
   GetPromptResult,
@@ -129,11 +130,110 @@ export interface ClientOpts {
 // an id (notifications/progress, notifications/message, ...).
 export type NotificationHandler = (n: JsonRpcRequest) => void;
 
+// Server-initiated request handler. The handler returns the JSON-RPC
+// response payload; transports write it back on the same logical channel
+// (stdio stdin, or another Streamable HTTP POST). Throwing a JsonRpcError
+// preserves its code; any other throw becomes -32603 Internal error.
+export type ServerRequestHandler = (n: JsonRpcRequest) => Promise<JsonRpcResponse>;
+
+function isRecord(v: unknown): boolean {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function hasKey(v: unknown, key: string): boolean {
+  return isRecord(v) && Object.prototype.hasOwnProperty.call(v, key);
+}
+
+// Classifies inbound wire values without casting first. A cast into a named
+// interface is a runtime shape assertion under scriptc, so required keys are
+// validated through an index record before the typed value is produced.
+export function serverRequestFromMessage(msg: unknown): JsonRpcRequest | null {
+  if (!isRecord(msg)) {
+    return null;
+  }
+  const o = msg as { [k: string]: unknown };
+  if (o["jsonrpc"] !== "2.0" || typeof o["method"] !== "string") {
+    return null;
+  }
+  const id = o["id"];
+  if (typeof id !== "number" && typeof id !== "string") {
+    return null;
+  }
+  return msg as JsonRpcRequest;
+}
+
+export function notificationFromMessage(msg: unknown): JsonRpcRequest | null {
+  if (!isRecord(msg)) {
+    return null;
+  }
+  const o = msg as { [k: string]: unknown };
+  if (o["jsonrpc"] !== "2.0" || typeof o["method"] !== "string") {
+    return null;
+  }
+  if (hasKey(msg, "id") && o["id"] !== null) {
+    return null;
+  }
+  return msg as JsonRpcRequest;
+}
+
+// Validates any response envelope, independent of the caller's pending id.
+export function responseEnvelopeFromMessage(msg: unknown): JsonRpcResponse | null {
+  if (!isRecord(msg)) {
+    return null;
+  }
+  const o = msg as { [k: string]: unknown };
+  if (o["jsonrpc"] !== "2.0") {
+    return null;
+  }
+  const id = o["id"];
+  if (id !== null && typeof id !== "number" && typeof id !== "string") {
+    return null;
+  }
+  if (!hasKey(msg, "result") && !hasKey(msg, "error")) {
+    return null;
+  }
+  return msg as JsonRpcResponse;
+}
+
+export function responseFromMessage(msg: unknown, wantId: unknown): JsonRpcResponse | null {
+  if (!isRecord(msg)) {
+    return null;
+  }
+  const o = msg as { [k: string]: unknown };
+  if (o["jsonrpc"] !== "2.0" || o["id"] !== wantId) {
+    return null;
+  }
+  if (!hasKey(msg, "result") && !hasKey(msg, "error")) {
+    return null;
+  }
+  return msg as JsonRpcResponse;
+}
+
+function thrownErrorResponse(id: unknown, err: unknown): JsonRpcResponse {
+  let code = INTERNAL_ERROR;
+  let message = String(err);
+  if (isRecord(err)) {
+    const o = err as { [k: string]: unknown };
+    if (typeof o["code"] === "number") {
+      code = o["code"] as number;
+    }
+    if (typeof o["message"] === "string") {
+      message = o["message"] as string;
+    }
+  }
+  return {
+    jsonrpc: "2.0",
+    id: typeof id === "number" || typeof id === "string" ? id : null,
+    error: { code: code, message: message },
+  };
+}
+
 // Transport contract. Declared as a base CLASS (not an interface): the
 // client stores one as a field, and a function-bearing record can't live
 // in a class field under the subset — a class member always can.
 export class ClientTransport {
   _note: NotificationHandler | null = null;
+  _serverRequest: ServerRequestHandler | null = null;
 
   // Sends one request and resolves its matching response envelope.
   // Transports deliver notifications through the handler installed by
@@ -144,8 +244,60 @@ export class ClientTransport {
     return Promise.reject(new Error("ClientTransport.request not implemented"));
   }
 
+  // Sends a response to a server-initiated request. HTTP transports post it
+  // back to the endpoint; stdio writes it to the child stdin. No-op-shaped
+  // transports may reject because unsolicited server traffic cannot exist
+  // there in practice.
+  respond(res: JsonRpcResponse, timeoutMs: number): Promise<void> {
+    void res;
+    void timeoutMs;
+    return Promise.reject(new Error("ClientTransport.respond not implemented"));
+  }
+
+  // MCP 2025-06-18 echoes the negotiated protocol version on subsequent
+  // Streamable HTTP requests. Transports that do not use HTTP ignore this.
+  setProtocolVersion(version: string): void {
+    void version;
+  }
+
+  // Drops HTTP session/protocol state after the server reports 404. Stdio
+  // and in-memory transports have no such state.
+  clearSession(): void {}
+
+  // Installed by users (normally through Client.onServerRequest) for
+  // server-initiated requests. Without a handler the transport answers ping
+  // successfully and other methods with -32601 rather than hanging the server.
+  setOnServerRequest(h: ServerRequestHandler): void {
+    this._serverRequest = h;
+  }
+
+  // Answers one validated server request and normalizes the reply envelope.
+  // The request id always wins over a mismatched handler-provided id.
+  async _answerServerRequest(req: JsonRpcRequest, timeoutMs: number): Promise<void> {
+    const id = req.id === undefined || req.id === null ? null : req.id;
+    let reply: JsonRpcResponse | null = null;
+    if (this._serverRequest !== null) {
+      try {
+        reply = await this._serverRequest(req);
+      } catch (e) {
+        reply = thrownErrorResponse(id, e);
+      }
+    }
+    const out: JsonRpcResponse = { jsonrpc: "2.0", id: id };
+    if (reply !== null && reply.error !== undefined && reply.error !== null) {
+      out.error = reply.error;
+    } else if (reply !== null) {
+      out.result = reply.result === undefined ? null : reply.result;
+    } else if (req.method === "ping") {
+      out.result = {};
+    } else {
+      out.error = { code: METHOD_NOT_FOUND, message: "Method not found" };
+    }
+    await this.respond(out, timeoutMs);
+  }
+
   // Opens a long-lived notification channel (HTTP transports: the
-  // ?stream=progress SSE feed). No-op by default; stdio has no separate
+  // standalone GET SSE feed). No-op by default; stdio has no separate
   // channel — notifications arrive on the same stream.
   openEvents(timeoutMs: number): Promise<void> {
     void timeoutMs;
