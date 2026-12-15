@@ -122,6 +122,35 @@ test("rawJson sends a pre-serialised JSON string untouched", () => {
   assert.equal(res.headers["content-length"], String(Buffer.byteLength(doc)));
 });
 
+test("static segments match their WHATWG percent-encoded wire form", async () => {
+  const app = createRouter();
+  app.get("/café", (c) => c.text("cafe"));
+  app.get("/a b", (c) => c.text("space"));
+  app.get("/plus+", (c) => c.text("plus"));
+  app.get("/q?x#y\\z", (c) => c.text("delims"));
+
+  assert.equal(call(app, { url: "/caf%C3%A9" }).body, "cafe");
+  assert.equal(call(app, { url: "/caf%c3%a9" }).body, "cafe");
+  assert.equal(call(app, { url: "/a%20b" }).body, "space");
+  assert.equal(call(app, { url: "/plus+" }).body, "plus");
+  assert.equal(call(app, { url: "/q%3Fx%23y%5Cz" }).body, "delims");
+  for (const p of ["/café", "/caf%C3%A9", "/a%20b"]) {
+    const res = await app.fetch(new Request("http://localhost" + p));
+    assert.equal(res.status, 200, p);
+  }
+});
+
+test("already-encoded static registrations are not double-encoded", () => {
+  const app = createRouter();
+  app.get("/caf%C3%A9", (c) => c.text("cafe"));
+  app.get("/a%20b", (c) => c.text("space"));
+  app.get("/low%c3%a9", (c) => c.text("low"));
+  assert.equal(call(app, { url: "/caf%C3%A9" }).body, "cafe");
+  assert.equal(call(app, { url: "/a%20b" }).body, "space");
+  assert.equal(call(app, { url: "/low%C3%A9" }).body, "low");
+  assert.equal(call(app, { url: "/low%c3%a9" }).body, "low");
+});
+
 test("param route captures and param() returns value", () => {
   const app = createRouter();
   app.get("/user/:id", (c) => c.json({ id: c.req.param("id") }));

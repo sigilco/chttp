@@ -22,6 +22,7 @@ app.post('/echo2', (c) => {
   return c.json({ ok: true })
 }, { body: true })
 app.get('/redir', (c) => c.redirect('/json'))
+app.get('/café', (c) => c.text('cafe'))
 
 const api = createRouter()
 api.get('/health', (c) => c.json({ ok: true }))

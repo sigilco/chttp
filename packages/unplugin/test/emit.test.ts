@@ -83,7 +83,7 @@ describe("emitGenModule", () => {
     const g = gen(SRC);
     assert.match(g, /if \(m === "HEAD"\)/);
     const head = g.slice(g.indexOf('if (m === "HEAD")'), g.indexOf('if (m === "POST")'));
-    assert.match(head, /segs\[1\] === "json"/);
+    assert.match(head, /__chttpStaticSegEq\(segs\[1\], "json"\)/);
   });
 
   it("sorts checks by path precedence (static < param < wildcard)", () => {
@@ -95,7 +95,7 @@ app.get('/a/b', (c) => c.text('s'))
 app.get('/a/:x', (c) => c.text(c.req.param('x') || ''))
 `);
     const sect = g.slice(g.indexOf('if (m === "GET")'));
-    const iB = sect.indexOf('segs[2] === "b"');
+    const iB = sect.indexOf('__chttpStaticSegEq(segs[2], "b")');
     const iX = sect.indexOf("dec(segs[2])");
     const iW = sect.indexOf("segs.length >= 3");
     assert.ok(iB >= 0 && iX > iB && iW > iX, "expected static then param then wildcard");
@@ -108,8 +108,8 @@ export const app = createRouter()
 app.all('/any', (c) => c.text('any'))
 app.get('/g', (c) => c.text('g'))
 `);
-    assert.ok(g.indexOf('if (m === "GET")') < g.lastIndexOf('segs[1] === "any"'));
-    const tail = g.slice(g.lastIndexOf('segs[1] === "any"'));
+    assert.ok(g.indexOf('if (m === "GET")') < g.lastIndexOf('__chttpStaticSegEq(segs[1], "any")'));
+    const tail = g.slice(g.lastIndexOf('__chttpStaticSegEq(segs[1], "any")'));
     assert.match(tail, /run\d\(req, res\)/);
   });
 

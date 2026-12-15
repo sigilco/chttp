@@ -88,6 +88,7 @@ app.get('/user/:id', (c) => c.json({ id: c.req.param('id') }))
 app.get('/files/*', (c) => c.text(c.req.param('*') || ''))
 app.post('/echo', (c) => c.text(c.req.body()), { body: true })
 app.get('/redir', (c) => c.redirect('/json'))
+app.get('/café', (c) => c.text('cafe'))
 
 const api = createRouter()
 api.get('/health', (c) => c.json({ ok: true }))
@@ -184,6 +185,15 @@ describe("e2e: generated dispatch executes against the real App", () => {
     assert.equal(r.res.body, '{"hello":"world"}');
     assert.equal(r.res.headers["content-type"], "application/json; charset=utf-8");
     assert.equal(r.res.headers["content-length"], "17");
+  });
+
+  it("matches non-ASCII static segments in uppercase and lowercase wire form", () => {
+    const upper = hit("GET", "/caf%C3%A9");
+    assert.equal(upper.handled, true);
+    assert.equal(upper.res.body, "cafe");
+    const lower = hit("GET", "/caf%c3%a9");
+    assert.equal(lower.handled, true);
+    assert.equal(lower.res.body, "cafe");
   });
 
   it("serves a param route through a ctx runner", () => {
@@ -380,6 +390,8 @@ describe("e2e: generated fetch dispatch executes against the real App", () => {
     assert.equal(await u.text(), '{"id":"a b"}');
     const w = await go("GET", "/files/a/b/c.txt");
     assert.equal(await w.text(), "a/b/c.txt");
+    const cafe = await go("GET", "/caf%c3%a9");
+    assert.equal(await cafe.text(), "cafe");
   });
 
   it("buffers the body via _bufferFetch for write methods", async () => {

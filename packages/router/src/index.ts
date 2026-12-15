@@ -989,6 +989,72 @@ function newNode(nodes: RouteNode[], seg: string, kind: number): number {
   return nodes.length - 1;
 }
 
+// Canonical wire form for one static route segment. Request paths arrive
+// percent-encoded by WHATWG URL parsing (and by conforming HTTP clients),
+// while route declarations are normally written as readable text. Routing
+// must compare those two forms byte-for-byte, so static registration text is
+// normalized through the same URL path encoder. Existing valid percent
+// triplets are preserved; `+` remains a literal plus in paths (unlike query
+// decoding). Exported for the build-time lowering plugin, whose matcher must
+// normalize identically.
+function hexValue(code: number): number {
+  if (code >= 48 && code <= 57) {
+    return code - 48;
+  }
+  if (code >= 65 && code <= 70) {
+    return code - 55;
+  }
+  if (code >= 97 && code <= 102) {
+    return code - 87;
+  }
+  return -1;
+}
+
+function uppercasePercentTriples(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (
+      s.charCodeAt(i) === 37 &&
+      i + 2 < s.length &&
+      hexValue(s.charCodeAt(i + 1)) >= 0 &&
+      hexValue(s.charCodeAt(i + 2)) >= 0
+    ) {
+      out = out + "%" + s.charAt(i + 1).toUpperCase() + s.charAt(i + 2).toUpperCase();
+      i = i + 2;
+    } else {
+      out = out + s.charAt(i);
+    }
+  }
+  return out;
+}
+
+function escapeUrlPathDelimiters(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charAt(i);
+    if (ch === "?") {
+      out += "%3F";
+    } else if (ch === "#") {
+      out += "%23";
+    } else if (ch === "\\") {
+      out += "%5C";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function encodeStaticPathSegment(seg: string): string {
+  const s = String(seg);
+  const prepared = escapeUrlPathDelimiters(s);
+  try {
+    return uppercasePercentTriples(new URL("http://chttp.local/" + prepared).pathname.slice(1));
+  } catch {
+    return uppercasePercentTriples(prepared);
+  }
+}
+
 function addRoute(nodes: RouteNode[], method: string, path: string, hIdx: number): void {
   const m = String(method);
   const p = String(path);
@@ -1011,6 +1077,8 @@ function addRoute(nodes: RouteNode[], method: string, path: string, hIdx: number
       if (seg === "") {
         throw new Error("chttp: empty :param name in " + p);
       }
+    } else {
+      seg = encodeStaticPathSegment(seg);
     }
     let child = -1;
     const ch = nodes[ni].children;
@@ -1048,7 +1116,30 @@ function segEq(path: string, pos: number, end: number, seg: string): boolean {
     return false;
   }
   for (let i = 0; i < s.length; i++) {
-    if (path.charCodeAt(pos + i) !== s.charCodeAt(i)) {
+    const a = path.charCodeAt(pos + i);
+    const b = s.charCodeAt(i);
+    // Percent-encoded octets are case-insensitive. Route segments are stored
+    // uppercase; request targets may carry lowercase hex, so compare valid
+    // triplets by value without allocating a normalized request path.
+    if (
+      a === 37 &&
+      b === 37 &&
+      i + 2 < s.length &&
+      hexValue(path.charCodeAt(pos + i + 1)) >= 0 &&
+      hexValue(path.charCodeAt(pos + i + 2)) >= 0 &&
+      hexValue(s.charCodeAt(i + 1)) >= 0 &&
+      hexValue(s.charCodeAt(i + 2)) >= 0
+    ) {
+      if (
+        hexValue(path.charCodeAt(pos + i + 1)) !== hexValue(s.charCodeAt(i + 1)) ||
+        hexValue(path.charCodeAt(pos + i + 2)) !== hexValue(s.charCodeAt(i + 2))
+      ) {
+        return false;
+      }
+      i = i + 2;
+      continue;
+    }
+    if (a !== b) {
       return false;
     }
   }
@@ -2021,16 +2112,18 @@ export class App {
   //
   //   app.fetchShim(method, url, headers, body, function (status, hdrList, out) {
   //     res.statusCode = status;
-  //     for (let i = 0; i + 1 < hdrList.length; i += 2) {
-  //       res.setHeader(hdrList[i], hdrList[i + 1]);
-  //     }
+  //     // Write hdrList pairs to res, collecting repeated set-cookie values
+  //     // into one array before res.setHeader; one pair per setHeader call
+  //     // would keep only the last cookie.
   //     res.end(out);
   //   });
   //
   // hdrList is a flat [k1, v1, k2, v2, ...] array in finalization order —
   // appendHeader keys appear once per appended value, matching HTTP wire
-  // semantics. `respond` may fire synchronously for 404/405 fast paths;
-  // hosts must treat it as fire-and-forget (same contract as handler()).
+  // semantics. Hosts must preserve repeated fields when adapting it to their
+  // response object (especially set-cookie). `respond` may fire synchronously
+  // for 404/405 fast paths; hosts must treat it as fire-and-forget (same
+  // contract as handler()).
   // JS runtimes should keep using app.fetch — this entry exists so the
   // same route table is exercisable in a native ELF (bench/apps/
   // fetch-surface.ts is the working example).
