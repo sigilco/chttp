@@ -12,6 +12,7 @@ import {
   isNotification,
   levelIndex,
   logNotification,
+  MemoryEventStore,
   NoEmitterError,
   notification,
   parseBody,
@@ -181,10 +182,22 @@ export async function main(): Promise<string> {
 
   // Transport surfaces (Request consumption only — constructing one is a
   // Node-side concern; the ELF smoke drives handleRequest + SSE directly).
+  const eventStore = new MemoryEventStore(4);
+  const storedEventId = await eventStore.storeEvent("gate-stream", "{}");
+  const replayed: string[] = [];
+  const replayStream = await eventStore.replayEventsAfter(
+    storedEventId,
+    async function (eventId, messageJson) {
+      replayed.push(eventId + messageJson);
+    },
+  );
+  void replayStream;
   const t = new StreamableHttpTransport(server, {
     endpoint: "/mcp",
     allowSseGet: true,
     maxBodyBytes: 1024,
+    eventStore: eventStore,
+    retryIntervalMs: 25,
   });
   const routeHandler = StreamableHttpTransport.route(server);
   const rpcRes = await t.handleRequest(parseBody(reqs[1]));
@@ -200,6 +213,16 @@ export async function main(): Promise<string> {
   const postRes = await routeHandler(postReq);
   void postRes;
   await t.pushProgress(null, notification("notifications/progress", { progress: 1 }));
+  let reverseUnavailable = "";
+  try {
+    await server.request("missing-session", "ping", {}, { timeoutMs: 10 });
+  } catch (e) {
+    reverseUnavailable = String(e);
+  }
+  const unsolicitedReverse = server._receiveReverseResponse(
+    { jsonrpc: "2.0", id: "missing", result: {} },
+    "missing-session",
+  );
   const sess = new SseSession("s1");
   void sess;
   await t.close();
@@ -305,14 +328,23 @@ export async function main(): Promise<string> {
   // Transport constructors + pure helpers.
   const tgt = parseHttpTarget("http://localhost:9/mcp?x=1");
   const tgtTls = parseHttpTarget("https://example.com/");
-  const httpT = new HttpClientTransport({ url: "http://localhost:9/mcp" });
+  const httpT = new HttpClientTransport({
+    url: "http://localhost:9/mcp",
+    resumeEvents: true,
+    reconnectDelayMs: 5,
+  });
   httpT.setOnNotification((n) => {
     void n.method;
   });
-  const fetchT = new FetchClientTransport({ url: "http://localhost:9/mcp" });
+  const fetchT = new FetchClientTransport({
+    url: "http://localhost:9/mcp",
+    resumeEvents: true,
+    reconnectDelayMs: 5,
+  });
   const stdioT = new StdioClientTransport({ command: "echo", args: ["x"] });
   const dec1 = new SseDecoder();
-  const evs = dec1.feed('data: {"a":1}\n\nevent: ping\ndata: x\ndata: y\n\n');
+  const evs = dec1.feed('data: {"a":1}\n\nevent: ping\ndata: x\ndata: y\n\nretry: 20\n\n');
+  const retryMs = dec1.retryMs();
   const evs2 = dec1.end();
   const evs3 = decodeSseEvents(": ka\ndata: z\n\n");
   const resp = parseHttpResponse(
@@ -372,6 +404,10 @@ export async function main(): Promise<string> {
     String(hr.status) +
     String(cve.issuesJson) +
     String(cte.code) +
-    String(gate.eventsOpened)
+    String(gate.eventsOpened) +
+    reverseUnavailable +
+    String(unsolicitedReverse) +
+    String(replayed.length) +
+    String(retryMs)
   );
 }

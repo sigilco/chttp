@@ -35,6 +35,12 @@ export const openapiDocument = {
         responses: { "200": { description: "OK" } },
       },
     },
+    "/café": {
+      get: {
+        summary: "GET /café",
+        responses: { "200": { description: "OK" } },
+      },
+    },
     "/echo": {
       post: {
         summary: "POST /echo",
@@ -104,6 +110,7 @@ export const chttpRouteTable: { method: string; path: string }[] = [
   { method: "POST", path: "/echo" },
   { method: "POST", path: "/echo2" },
   { method: "GET", path: "/redir" },
+  { method: "GET", path: "/café" },
   { method: "GET", path: "/api/deep/:id" },
   { method: "GET", path: "/api/health" },
   { method: "GET", path: "/mwd" },

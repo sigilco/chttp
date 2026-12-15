@@ -88,10 +88,34 @@ proprietary channel:
 requests as an opaque token. After a successful initialize handshake the
 HTTP transports also echo the negotiated `mcp-protocol-version`. A `404`
 for that session clears the stale state, starts a new initialize session,
-and retries the rejected request once, as Streamable HTTP requires. Reverse
-requests arriving either on a POST's SSE response stream or on the
-standalone GET events stream are answered through the transport's reverse
-channel (another POST for HTTP, stdin for stdio).
+and retries the rejected request once, as Streamable HTTP requires. The same
+reinitialization runs when the reconnecting standalone events stream discovers
+the expiry. Reverse requests arriving either on a POST's SSE response stream or
+on the standalone GET events stream are answered through the transport's
+reverse channel (another POST for HTTP, stdin for stdio). Registering
+`onServerRequest` opens the standalone stream when the server supports it;
+a `405` there is tolerated because a server may send reverse traffic on
+POST response streams instead.
+
+`FetchClientTransport` and `HttpClientTransport` accept two resumability
+options:
+
+```ts
+new FetchClientTransport({
+  url,
+  resumeEvents: true,
+  reconnectDelayMs: 1000,
+});
+```
+
+With `resumeEvents`, a closed standalone events stream is opened again.
+The client remembers the last SSE event id and sends it as `Last-Event-ID`
+on the reconnect. A server-sent SSE `retry:` field overrides
+`reconnectDelayMs` for later reconnects. If the server rejects the cursor
+with `400` (unknown or evicted), the client drops it and the next retry
+opens a fresh stream rather than repeating the same cursor forever. Without
+an event store on the server, the stream reconnects but missed events are
+not replayed.
 
 ```ts
 client.onServerRequest(async (req) => {

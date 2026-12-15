@@ -52,6 +52,12 @@ printf '%s\n' "$res" | grep -q '"id":null' \
 printf '%s\n' "$res" | grep -q '"code":-32700' \
   || fail "parse error code: $res"
 
+res=$("$OUT" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' reverse)
+printf '%s\n' "$res" | grep -q 'reverse-smoke: {"ok":true}' \
+  || fail "native reverse request correlation: $res"
+printf '%s\n' "$res" | grep -q 'replay:1 stream:sess' \
+  || fail "memory event store replay: $res"
+
 # ---------- client smoke (socket HTTP transport inside the ELF) ----------
 
 OUTC="${TMPDIR:-/tmp}/chttp-mcp-elf-client-smoke"

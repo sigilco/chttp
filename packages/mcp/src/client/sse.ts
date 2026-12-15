@@ -15,12 +15,14 @@ export class SseDecoder {
   _data: string;
   _event: string | null;
   _id: string | null;
+  _retryMs: number | null;
 
   constructor() {
     this._buf = "";
     this._data = "";
     this._event = null;
     this._id = null;
+    this._retryMs = null;
   }
 
   // Feed a text chunk; returns every event completed by a blank line.
@@ -105,7 +107,19 @@ export class SseDecoder {
       this._event = value;
     } else if (field === "id") {
       this._id = value;
+    } else if (field === "retry") {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0) {
+        this._retryMs = Math.floor(n);
+      }
     }
+  }
+
+  // Most recent retry directive encountered anywhere in the stream. Retry is
+  // connection state rather than event payload: a retry-only frame carries no
+  // data and therefore produces no SseEvent, but still controls reconnecting.
+  retryMs(): number | null {
+    return this._retryMs;
   }
 
   _dispatch(): SseEvent | null {

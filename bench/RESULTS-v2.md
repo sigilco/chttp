@@ -827,3 +827,22 @@ statically under 0.4.7, and all eleven gates in `scripts/scriptc-gate.sh`
 stay at 100% static. The 0.4.6 changelog change to what `scriptc coverage`
 measures (Node islands auto, SC8001 a note rather than a fence) did not move
 this repo's 100% static gate.
+
+## 2026-12-15 — static segment wire-form matching evidence
+
+Required re-run after changing runtime static-segment matching. Subject:
+`chttp-node` only, `bash bench/run.sh chttp-node`, autocannon `-c64 -d6`,
+median of 3 on a shared Linux x64 VM. This is evidence that the cells ran
+cleanly, not a comparable re-baseline: no `raw-node` control was run and the
+host is not the ENV.md rig.
+
+| subject | json | user | echo64 | echo1k | deep | files | missing | mixed |
+|---|---|---|---|---|---|---|---|---|
+| chttp-node | 58,971 | 61,355 | 47,824 | 46,437 | 58,885 | 57,499 | 49,031 | 31,527 |
+
+Zero errors/timeouts/non-2xx were recorded except in `missing`, where the
+expected 404 response is counted as non-2xx by the harness. Cold start
+median was 167 ms over 10 reps; RSS after 100k `/json` requests was 124 MB.
+Raw JSONL: `bench/results/chttp-node.jsonl` and
+`bench/results/chttp-node.meta.jsonl` in the run workspace (results output is
+not committed).

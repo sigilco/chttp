@@ -48,8 +48,18 @@ const srv = createServer(function (req: IncomingMessage, res: ServerResponse): v
       body,
       function (status: number, hdrList: string[], out: string): void {
         res.statusCode = status;
+        const setCookies: string[] = [];
         for (let i = 0; i + 1 < hdrList.length; i += 2) {
-          res.setHeader(String(hdrList[i]), String(hdrList[i + 1]));
+          const key = String(hdrList[i]).toLowerCase();
+          const value = String(hdrList[i + 1]);
+          if (key === "set-cookie") {
+            setCookies.push(value);
+          } else {
+            res.setHeader(String(hdrList[i]), value);
+          }
+        }
+        if (setCookies.length > 0) {
+          res.setHeader("set-cookie", setCookies);
         }
         res.end(out);
       },

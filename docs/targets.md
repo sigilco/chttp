@@ -54,6 +54,11 @@ runs the same route table through the shared `_dispatchPrim` dispatch
 primitive. The gate [`bench/apps/chttp-fetch.ts`](../bench/apps/chttp-fetch.ts)
 keeps that path at 100% static coverage as part of the standard gate suite.
 
+A host adapter must buffer the request body before calling `fetchShim` for
+non-GET/HEAD methods. `hdrList` preserves repeated fields as repeated pairs;
+collect repeated `set-cookie` values into one array before calling Node's
+`res.setHeader`, since one call per pair keeps only the last cookie.
+
 ## Bundler pipeline
 
 `unplugin-scriptc` runs `scriptc build` inside Vite. `@chttp/unplugin` additionally lowers the route table at build time: [Route lowering plugin](unplugin.md).

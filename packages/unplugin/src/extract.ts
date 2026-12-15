@@ -6,6 +6,7 @@
 // app.on) is a compile-time string literal. Anything else is left to the
 // runtime router and reported as a warning, never silently dropped.
 
+import { encodeStaticPathSegment } from "@chttp/router";
 import type { AstSource, CallExpression, Expression, Node, Parser } from "./parse/index.ts";
 import { getParser } from "./parse/index.ts";
 import type { ModuleModel, RouteSpec, SegSpec, StaticSend } from "./model.ts";
@@ -239,7 +240,7 @@ function parsePath(p: string): { segs: SegSpec[] | null; err: string } {
       }
       segs.push({ kind: 1, lit: name });
     } else {
-      segs.push({ kind: 0, lit: s });
+      segs.push({ kind: 0, lit: encodeStaticPathSegment(s) });
     }
   }
   return { segs: segs, err: "" };

@@ -68,6 +68,19 @@ export type JsonSchemaEmitter = (schema: StandardSchemaV1) => JsonSchemaObject;
 
 export type RequestId = number | string;
 
+// Resumability seam for Streamable HTTP. Unlike the TypeScript SDK's object-
+// shaped EventStore, messages cross this interface as canonical JSON text:
+// scriptc cannot store arbitrary JSON-RPC records in a generic class/record
+// field, while every implementation can persist or replicate text. The event
+// id is opaque to the transport. replayEventsAfter resolves to the stream id
+// the events belong to, or null when the event id is unknown.
+export type EventReplaySend = (eventId: string, messageJson: string) => Promise<void>;
+
+export interface EventStore {
+  storeEvent(streamId: string, messageJson: string): Promise<string>;
+  replayEventsAfter(lastEventId: string, send: EventReplaySend): Promise<string | null>;
+}
+
 export interface JsonRpcRequest {
   jsonrpc: "2.0";
   id?: RequestId;
@@ -291,4 +304,17 @@ export interface StreamableHttpOpts {
   allowedOrigins?: string[];
   // Maximum request body size in bytes. Default 1048576 (1MB).
   maxBodyBytes?: number;
+  // Optional event store enabling SSE resumability. Events written to the
+  // standalone stream are stored before delivery, and a GET carrying
+  // Last-Event-ID replays the tail for that stream. The interface is
+  // intentionally callback-shaped so applications can inject memory, SQLite,
+  // Redis, or another replicated store without middleware wrapping.
+  eventStore?: EventStore;
+  // Optional SSE retry hint in milliseconds, emitted when a stream opens.
+  retryIntervalMs?: number;
+}
+
+export interface ServerRequestOpts {
+  // Maximum time to wait for the client's response. Default 30000.
+  timeoutMs?: number;
 }

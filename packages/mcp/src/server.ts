@@ -6,6 +6,7 @@
 // emitted JSON Schemas are stored as serialized JSON text for the same
 // reason.
 
+import { randomUUID } from "node:crypto";
 import {
   errorFor,
   errorResponse,
@@ -14,7 +15,7 @@ import {
   requestId,
   resultResponse,
 } from "./jsonrpc.ts";
-import { INVALID_PARAMS } from "./errors.ts";
+import { INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError } from "./errors.ts";
 import { isLogLevel, levelIndex, logNotification, progressNotification } from "./progress.ts";
 import {
   emitSchemaJson,
@@ -39,6 +40,7 @@ import type {
   ResourceHandler,
   ResourceOpts,
   ServerOpts,
+  ServerRequestOpts,
   StandardSchemaV1,
   ToolContext,
   ToolDef,
@@ -71,6 +73,38 @@ export class SinkEntry {
   constructor(push: (json: string) => void) {
     this.push = push;
     this.open = true;
+  }
+}
+
+// One transport-provided reverse channel. send returns true when the message
+// was either written to a live client stream or durably stored for replay;
+// false means the target session is not reachable through that transport.
+export class ReverseSinkEntry {
+  send: (sessionId: string, req: JsonRpcRequest) => Promise<boolean>;
+  open: boolean;
+  constructor(send: (sessionId: string, req: JsonRpcRequest) => Promise<boolean>) {
+    this.send = send;
+    this.open = true;
+  }
+}
+
+class PendingReverseRequest {
+  id: string;
+  sessionId: string;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+  clearTimer: (() => void) | null;
+  constructor(
+    id: string,
+    sessionId: string,
+    resolve: (value: unknown) => void,
+    reject: (error: unknown) => void,
+  ) {
+    this.id = id;
+    this.sessionId = sessionId;
+    this.resolve = resolve;
+    this.reject = reject;
+    this.clearTimer = null;
   }
 }
 
@@ -141,6 +175,8 @@ export class Server {
   _prHandlers: PrmFn[];
 
   _sinks: SinkEntry[];
+  _reverseSinks: ReverseSinkEntry[];
+  _pendingReverse: PendingReverseRequest[];
 
   constructor(opts: ServerOpts) {
     this._name = String(opts.name);
@@ -178,6 +214,8 @@ export class Server {
     this._prHandlers = [];
 
     this._sinks = [];
+    this._reverseSinks = [];
+    this._pendingReverse = [];
   }
 
   // ---------- registration ----------
@@ -301,6 +339,138 @@ export class Server {
     const e = new SinkEntry(push);
     this._sinks.push(e);
     return e;
+  }
+
+  // Registers a server-to-client request channel. Keeping this separate from
+  // the notification sink preserves the simple broadcast path and lets
+  // transports opt into reverse requests independently (HTTP SSE does; a
+  // minimal stdio transport may not).
+  registerReverseChannel(
+    send: (sessionId: string, req: JsonRpcRequest) => Promise<boolean>,
+  ): ReverseSinkEntry {
+    const e = new ReverseSinkEntry(send);
+    this._reverseSinks.push(e);
+    return e;
+  }
+
+  _pendingReverseIndex(id: string): number {
+    for (let i = 0; i < this._pendingReverse.length; i++) {
+      if (this._pendingReverse[i].id === id) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  _removePendingReverse(id: string): PendingReverseRequest | null {
+    const at = this._pendingReverseIndex(id);
+    if (at < 0) {
+      return null;
+    }
+    const pending = this._pendingReverse[at];
+    this._pendingReverse.splice(at, 1);
+    return pending;
+  }
+
+  // Sends a server-initiated JSON-RPC request to one initialized client
+  // session and waits for its response. The transport owns the actual wire
+  // routing (live standalone SSE or stored replay); this method owns id
+  // allocation, correlation, timeout, and error-envelope conversion. Requiring
+  // the session id is deliberate: this Server may multiplex many clients over
+  // one route, unlike the one-transport-per-session shape of the reference
+  // TypeScript SDK.
+  async request(
+    sessionId: string,
+    method: string,
+    params?: { [k: string]: unknown },
+    opts?: ServerRequestOpts,
+  ): Promise<unknown> {
+    const id = randomUUID();
+    let resolveFn: ((value: unknown) => void) | null = null;
+    let rejectFn: ((error: unknown) => void) | null = null;
+    const done = new Promise<unknown>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    if (resolveFn === null || rejectFn === null) {
+      throw new Error("reverse request promise did not initialize");
+    }
+    const pending = new PendingReverseRequest(id, sessionId, resolveFn, rejectFn);
+    this._pendingReverse.push(pending);
+
+    const req: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id: id,
+      method: method,
+      params: params === undefined ? {} : params,
+    };
+    const timeoutMs = opts !== undefined && opts.timeoutMs !== undefined ? opts.timeoutMs : 30000;
+    const timer = setTimeout(
+      () => {
+        const timedOut = this._removePendingReverse(id);
+        if (timedOut !== null) {
+          timedOut.reject(
+            new JsonRpcError(INTERNAL_ERROR, "server-initiated request timed out: " + method),
+          );
+        }
+      },
+      Math.max(1, Math.floor(timeoutMs)),
+    );
+    pending.clearTimer = function (): void {
+      clearTimeout(timer);
+    };
+
+    let delivered = false;
+    let deliveryError: unknown = null;
+    for (let i = 0; i < this._reverseSinks.length; i++) {
+      const sink = this._reverseSinks[i];
+      if (sink.open) {
+        try {
+          if (await sink.send(sessionId, req)) {
+            delivered = true;
+            break;
+          }
+        } catch (e) {
+          deliveryError = e;
+        }
+      }
+    }
+    if (!delivered) {
+      this._removePendingReverse(id);
+      if (pending.clearTimer !== null) {
+        pending.clearTimer();
+      }
+      if (deliveryError !== null) {
+        throw deliveryError;
+      }
+      throw new Error("MCP client session is not reachable: " + sessionId);
+    }
+    return await done;
+  }
+
+  // Accepts a response envelope posted by a client for a server-initiated
+  // request. Returns false for unsolicited or cross-session responses; HTTP
+  // still acknowledges either shape with 202, but only true resolves a waiter.
+  _receiveReverseResponse(res: JsonRpcResponse, sessionId: string): boolean {
+    if (typeof res.id !== "string") {
+      return false;
+    }
+    for (let i = 0; i < this._pendingReverse.length; i++) {
+      const pending = this._pendingReverse[i];
+      if (pending.id === res.id && pending.sessionId === sessionId) {
+        this._pendingReverse.splice(i, 1);
+        if (pending.clearTimer !== null) {
+          pending.clearTimer();
+        }
+        if (res.error !== undefined && res.error !== null) {
+          pending.reject(new JsonRpcError(res.error.code, res.error.message));
+        } else {
+          pending.resolve(res.result === undefined ? null : res.result);
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   _broadcast(n: JsonRpcRequest): void {

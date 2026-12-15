@@ -31,6 +31,26 @@ describe("extractModule basics", () => {
     assert.equal(m.routes[0].needsBody, false);
   });
 
+  it("normalizes static segments to their percent-encoded wire form", () => {
+    const m = extractModule(
+      "routes.chttp.ts",
+      `
+import { createRouter } from '@chttp/router'
+export const app = createRouter()
+app.get('/café', (c) => c.text('cafe'))
+app.get('/a b', (c) => c.text('space'))
+app.get('/a%20c', (c) => c.text('already'))
+app.get('/low%c3%a9', (c) => c.text('low'))
+app.get('/plus+', (c) => c.text('plus'))
+app.get('/q?x#y\\\\z', (c) => c.text('delims'))
+`,
+    );
+    assert.deepEqual(
+      m.routes.map((r) => r.segs[0].lit),
+      ["caf%C3%A9", "a%20b", "a%20c", "low%C3%A9", "plus+", "q%3Fx%23y%5Cz"],
+    );
+  });
+
   it("specializes literal send-chains", () => {
     const m = extractModule("routes.chttp.ts", SRC_BASIC);
     const json = m.routes[0].staticSend;

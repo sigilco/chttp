@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { ModuleModel, RouteSpec, StaticSend } from "./model.ts";
 import { METHOD_ORDER, WRITE_METHODS } from "./model.ts";
 import { ROUTE_CONTRACT_VERSION } from "./contract.ts";
+import { staticSegmentMatcherSource } from "./emitshared.ts";
 
 const J = JSON.stringify;
 
@@ -156,7 +157,7 @@ function emitCheck(r: RouteSpec, runner: string, ind: string): string {
   for (let i = 0; i < r.segs.length; i++) {
     const s = r.segs[i];
     if (s.kind === 0) {
-      conds.push("segs[" + String(i + 1) + "] === " + J(s.lit));
+      conds.push("__chttpStaticSegEq(segs[" + String(i + 1) + "], " + J(s.lit) + ")");
     }
   }
   const out: string[] = [];
@@ -268,6 +269,7 @@ export function emitGenModule(model: ModuleModel, opts: EmitOptions): string {
     (r) => r.needsBody && (r.method === "*" || WRITE_METHODS[r.method] === true),
   );
   const needDec = ctxEmitted.some((r) => r.segs.some((s) => s.kind !== 0));
+  const needStaticEq = emitted.some((r) => r.segs.some((s) => s.kind === 0));
   const members: string[] = ["GenDispatch"];
   if (needCtx) {
     members.push("ReqView");
@@ -314,6 +316,9 @@ export function emitGenModule(model: ModuleModel, opts: EmitOptions): string {
   out.push("");
 
   // helpers
+  if (needStaticEq) {
+    out.push(staticSegmentMatcherSource());
+  }
   out.push("function __chttpSend500(res: ServerResponse): void {");
   out.push("  try {");
   out.push("    if (res.headersSent) {");

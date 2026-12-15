@@ -2,9 +2,9 @@
 // Source: routes.chttp.ts
 // Web Standards arm — satisfies contracts/route-contract-fetch.md.
 export const ROUTE_CONTRACT_VERSION = 4;
-// 11 route(s) lowered, 0 left to the runtime path.
-// warning: unplugin-chttp: /home/ubuntu/repos/chttp/fixtures/vite-app/src/routes.chttp.ts:41 get() with a non-literal path — this route stays runtime-only
-// warning: unplugin-chttp: /home/ubuntu/repos/chttp/fixtures/vite-app/src/routes.chttp.ts:44 multipart route — stays runtime-only (internal dispatch parses)
+// 12 route(s) lowered, 0 left to the runtime path.
+// warning: unplugin-chttp: /home/ubuntu/repos/chttp/fixtures/vite-app/src/routes.chttp.ts:42 get() with a non-literal path — this route stays runtime-only
+// warning: unplugin-chttp: /home/ubuntu/repos/chttp/fixtures/vite-app/src/routes.chttp.ts:45 multipart route — stays runtime-only (internal dispatch parses)
 
 import { GenFetch, ReqView, Ctx, _guardFetch, _bufferFetch, dec } from "../chttp.ts"
 import type { App, FetchResponseSink, WebReqView } from "../chttp.ts"
@@ -25,11 +25,57 @@ export const routeTable: ChttpRouteEntry[] = [
   { method: "POST", path: "/echo", kind: "static", handlerIdx: 4, needsBody: true },
   { method: "POST", path: "/echo2", kind: "static", handlerIdx: 5, needsBody: true },
   { method: "GET", path: "/redir", kind: "static", handlerIdx: 6, needsBody: false },
-  { method: "GET", path: "/api/deep/:id", kind: "param", handlerIdx: 7, needsBody: false },
-  { method: "GET", path: "/api/health", kind: "static", handlerIdx: 8, needsBody: false },
-  { method: "GET", path: "/mwd", kind: "static", handlerIdx: 9, needsBody: false },
-  { method: "*", path: "/any", kind: "static", handlerIdx: 10, needsBody: false },
+  { method: "GET", path: "/café", kind: "static", handlerIdx: 7, needsBody: false },
+  { method: "GET", path: "/api/deep/:id", kind: "param", handlerIdx: 8, needsBody: false },
+  { method: "GET", path: "/api/health", kind: "static", handlerIdx: 9, needsBody: false },
+  { method: "GET", path: "/mwd", kind: "static", handlerIdx: 10, needsBody: false },
+  { method: "*", path: "/any", kind: "static", handlerIdx: 11, needsBody: false },
 ]
+
+function __chttpHexValue(code: number): number {
+  if (code >= 48 && code <= 57) {
+    return code - 48
+  }
+  if (code >= 65 && code <= 70) {
+    return code - 55
+  }
+  if (code >= 97 && code <= 102) {
+    return code - 87
+  }
+  return -1
+}
+
+function __chttpStaticSegEq(value: string, seg: string): boolean {
+  if (value.length !== seg.length) {
+    return false
+  }
+  for (let i = 0; i < seg.length; i++) {
+    const a = value.charCodeAt(i)
+    const b = seg.charCodeAt(i)
+    if (
+      a === 37 &&
+      b === 37 &&
+      i + 2 < seg.length &&
+      __chttpHexValue(value.charCodeAt(i + 1)) >= 0 &&
+      __chttpHexValue(value.charCodeAt(i + 2)) >= 0 &&
+      __chttpHexValue(seg.charCodeAt(i + 1)) >= 0 &&
+      __chttpHexValue(seg.charCodeAt(i + 2)) >= 0
+    ) {
+      if (
+        __chttpHexValue(value.charCodeAt(i + 1)) !== __chttpHexValue(seg.charCodeAt(i + 1)) ||
+        __chttpHexValue(value.charCodeAt(i + 2)) !== __chttpHexValue(seg.charCodeAt(i + 2))
+      ) {
+        return false
+      }
+      i = i + 2
+      continue
+    }
+    if (a !== b) {
+      return false
+    }
+  }
+  return true
+}
 
 function __chttpSend500(sink: FetchResponseSink): void {
   try {
@@ -125,7 +171,18 @@ function run6(sink: FetchResponseSink): void {
   }
 }
 
-function run7(a: App, m: string, url: string, pm: string[], qs: string, path: string, headers: Record<string, string> | null, webReq: WebReqView | null, body: string, sink: FetchResponseSink): Promise<void> {
+function run7(sink: FetchResponseSink): void {
+  try {
+    sink.setStatus(200)
+    sink.setHeader("content-type", "text/plain; charset=UTF-8")
+    sink.setHeader("content-length", "4")
+    sink.writeBody("cafe")
+  } catch (e) {
+    __chttpSend500(sink)
+  }
+}
+
+function run8(a: App, m: string, url: string, pm: string[], qs: string, path: string, headers: Record<string, string> | null, webReq: WebReqView | null, body: string, sink: FetchResponseSink): Promise<void> {
   const rv = new ReqView(null, qs, path, url, m, headers === null ? undefined : headers)
   rv._seedPm(pm)
   rv._setWeb(webReq)
@@ -134,10 +191,10 @@ function run7(a: App, m: string, url: string, pm: string[], qs: string, path: st
   }
   const c = new Ctx(rv, sink)
   rv._setBody(body)
-  return _guardFetch(c, sink, function (): unknown { return a._chains[7](c) })
+  return _guardFetch(c, sink, function (): unknown { return a._chains[8](c) })
 }
 
-function run8(sink: FetchResponseSink): void {
+function run9(sink: FetchResponseSink): void {
   try {
     sink.setStatus(200)
     sink.setHeader("content-type", "application/json; charset=utf-8")
@@ -146,18 +203,6 @@ function run8(sink: FetchResponseSink): void {
   } catch (e) {
     __chttpSend500(sink)
   }
-}
-
-function run9(a: App, m: string, url: string, pm: string[], qs: string, path: string, headers: Record<string, string> | null, webReq: WebReqView | null, body: string, sink: FetchResponseSink): Promise<void> {
-  const rv = new ReqView(null, qs, path, url, m, headers === null ? undefined : headers)
-  rv._seedPm(pm)
-  rv._setWeb(webReq)
-  if (webReq !== null) {
-    rv.url = String(webReq.url)
-  }
-  const c = new Ctx(rv, sink)
-  rv._setBody(body)
-  return _guardFetch(c, sink, function (): unknown { return a._chains[9](c) })
 }
 
 function run10(a: App, m: string, url: string, pm: string[], qs: string, path: string, headers: Record<string, string> | null, webReq: WebReqView | null, body: string, sink: FetchResponseSink): Promise<void> {
@@ -170,6 +215,18 @@ function run10(a: App, m: string, url: string, pm: string[], qs: string, path: s
   const c = new Ctx(rv, sink)
   rv._setBody(body)
   return _guardFetch(c, sink, function (): unknown { return a._chains[10](c) })
+}
+
+function run11(a: App, m: string, url: string, pm: string[], qs: string, path: string, headers: Record<string, string> | null, webReq: WebReqView | null, body: string, sink: FetchResponseSink): Promise<void> {
+  const rv = new ReqView(null, qs, path, url, m, headers === null ? undefined : headers)
+  rv._seedPm(pm)
+  rv._setWeb(webReq)
+  if (webReq !== null) {
+    rv.url = String(webReq.url)
+  }
+  const c = new Ctx(rv, sink)
+  rv._setBody(body)
+  return _guardFetch(c, sink, function (): unknown { return a._chains[11](c) })
 }
 
 export class CompiledFetchRoutes extends GenFetch {
@@ -200,15 +257,15 @@ export class CompiledFetchRoutes extends GenFetch {
     }
     const segs = path.split("/")
     if (m === "GET") {
-      if (segs.length === 2 && segs[1] === "json") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "json")) {
         run0(sink)
         return true
       }
-      if (segs.length === 3 && segs[1] === "user") {
+      if (segs.length === 3 && __chttpStaticSegEq(segs[1], "user")) {
         await run1(this._a, m, u, ["id", dec(segs[2])], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length >= 3 && segs[1] === "files") {
+      if (segs.length >= 3 && __chttpStaticSegEq(segs[1], "files")) {
         let t = ""
         for (let j = 2; j < segs.length; j += 1) {
           if (j > 2) {
@@ -219,42 +276,46 @@ export class CompiledFetchRoutes extends GenFetch {
         await run2(this._a, m, u, ["*", dec(t)], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "q") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "q")) {
         await run3(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "redir") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "redir")) {
         run6(sink)
         return true
       }
-      if (segs.length === 4 && segs[1] === "api" && segs[2] === "deep") {
-        await run7(this._a, m, u, ["id", dec(segs[3])], qs, path, headers, webReq, body, sink)
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "caf%C3%A9")) {
+        run7(sink)
         return true
       }
-      if (segs.length === 3 && segs[1] === "api" && segs[2] === "health") {
-        run8(sink)
+      if (segs.length === 4 && __chttpStaticSegEq(segs[1], "api") && __chttpStaticSegEq(segs[2], "deep")) {
+        await run8(this._a, m, u, ["id", dec(segs[3])], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "mwd") {
-        await run9(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+      if (segs.length === 3 && __chttpStaticSegEq(segs[1], "api") && __chttpStaticSegEq(segs[2], "health")) {
+        run9(sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "any") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "mwd")) {
         await run10(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+        return true
+      }
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "any")) {
+        await run11(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
       return false
     }
     if (m === "HEAD") {
-      if (segs.length === 2 && segs[1] === "json") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "json")) {
         run0(sink)
         return true
       }
-      if (segs.length === 3 && segs[1] === "user") {
+      if (segs.length === 3 && __chttpStaticSegEq(segs[1], "user")) {
         await run1(this._a, m, u, ["id", dec(segs[2])], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length >= 3 && segs[1] === "files") {
+      if (segs.length >= 3 && __chttpStaticSegEq(segs[1], "files")) {
         let t = ""
         for (let j = 2; j < segs.length; j += 1) {
           if (j > 2) {
@@ -265,49 +326,53 @@ export class CompiledFetchRoutes extends GenFetch {
         await run2(this._a, m, u, ["*", dec(t)], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "q") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "q")) {
         await run3(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "redir") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "redir")) {
         run6(sink)
         return true
       }
-      if (segs.length === 4 && segs[1] === "api" && segs[2] === "deep") {
-        await run7(this._a, m, u, ["id", dec(segs[3])], qs, path, headers, webReq, body, sink)
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "caf%C3%A9")) {
+        run7(sink)
         return true
       }
-      if (segs.length === 3 && segs[1] === "api" && segs[2] === "health") {
-        run8(sink)
+      if (segs.length === 4 && __chttpStaticSegEq(segs[1], "api") && __chttpStaticSegEq(segs[2], "deep")) {
+        await run8(this._a, m, u, ["id", dec(segs[3])], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "mwd") {
-        await run9(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+      if (segs.length === 3 && __chttpStaticSegEq(segs[1], "api") && __chttpStaticSegEq(segs[2], "health")) {
+        run9(sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "any") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "mwd")) {
         await run10(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+        return true
+      }
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "any")) {
+        await run11(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
       return false
     }
     if (m === "POST") {
-      if (segs.length === 2 && segs[1] === "echo") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "echo")) {
         await run4(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "echo2") {
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "echo2")) {
         await run5(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
-      if (segs.length === 2 && segs[1] === "any") {
-        await run10(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+      if (segs.length === 2 && __chttpStaticSegEq(segs[1], "any")) {
+        await run11(this._a, m, u, [], qs, path, headers, webReq, body, sink)
         return true
       }
       return false
     }
-    if (segs.length === 2 && segs[1] === "any") {
-      await run10(this._a, m, u, [], qs, path, headers, webReq, body, sink)
+    if (segs.length === 2 && __chttpStaticSegEq(segs[1], "any")) {
+      await run11(this._a, m, u, [], qs, path, headers, webReq, body, sink)
       return true
     }
     return false
