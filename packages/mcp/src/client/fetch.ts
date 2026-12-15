@@ -20,6 +20,11 @@ const PROTOCOL_HEADER = "mcp-protocol-version";
 export interface FetchClientOpts {
   url: string;
   headers?: { [k: string]: string };
+  // Opt-in Streamable HTTP resumability: remember SSE event ids, reconnect a
+  // dropped standalone stream, and send Last-Event-ID on the replacement GET.
+  resumeEvents?: boolean;
+  // Delay between resume attempts. Default 1000ms.
+  reconnectDelayMs?: number;
 }
 
 export class FetchClientTransport extends ClientTransport {
@@ -30,6 +35,11 @@ export class FetchClientTransport extends ClientTransport {
 
   _abortFn: (() => void) | null;
   _dec: TextDecoder;
+  _resumeEvents: boolean;
+  _reconnectDelayMs: number;
+  _lastEventId: string | null;
+  _eventsWanted: boolean;
+  _serverRetryMs: number | null;
 
   constructor(opts: FetchClientOpts) {
     super();
@@ -39,6 +49,12 @@ export class FetchClientTransport extends ClientTransport {
     this._protocolVersion = null;
     this._abortFn = null;
     this._dec = new TextDecoder();
+    this._resumeEvents = opts.resumeEvents === true;
+    this._reconnectDelayMs =
+      opts.reconnectDelayMs === undefined ? 1000 : Math.max(1, Math.floor(opts.reconnectDelayMs));
+    this._lastEventId = null;
+    this._eventsWanted = false;
+    this._serverRetryMs = null;
   }
 
   sessionId(): string | null {
@@ -52,6 +68,9 @@ export class FetchClientTransport extends ClientTransport {
   clearSession(): void {
     this._sessionId = null;
     this._protocolVersion = null;
+    this._lastEventId = null;
+    this._eventsWanted = false;
+    this._serverRetryMs = null;
     if (this._abortFn !== null) {
       const abort = this._abortFn;
       this._abortFn = null;
@@ -236,7 +255,38 @@ export class FetchClientTransport extends ClientTransport {
   }
 
   openEvents(timeoutMs: number): Promise<void> {
+    this._eventsWanted = true;
     return this._openEvents(timeoutMs);
+  }
+
+  _eventHeaders(): { [k: string]: string } {
+    const headers = this._writeHeaders(false, "text/event-stream");
+    if (this._lastEventId !== null) {
+      headers["last-event-id"] = this._lastEventId;
+    }
+    return headers;
+  }
+
+  _noteSseRetry(sse: SseDecoder): void {
+    const retry = sse.retryMs();
+    if (retry !== null) {
+      this._serverRetryMs = retry;
+    }
+  }
+
+  _scheduleEventsReconnect(timeoutMs: number): void {
+    if (!this._resumeEvents || !this._eventsWanted) {
+      return;
+    }
+    const delayMs = this._serverRetryMs === null ? this._reconnectDelayMs : this._serverRetryMs;
+    setTimeout(() => {
+      if (!this._eventsWanted || this._abortFn !== null || this._sessionId === null) {
+        return;
+      }
+      this._openEvents(timeoutMs).catch(() => {
+        this._scheduleEventsReconnect(timeoutMs);
+      });
+    }, delayMs);
   }
 
   async _openEvents(timeoutMs: number): Promise<void> {
@@ -249,13 +299,26 @@ export class FetchClientTransport extends ClientTransport {
       aborted = true;
       ac.abort();
     };
-    const res = await fetch(this._url, {
-      method: "GET",
-      headers: this._writeHeaders(false, "text/event-stream"),
-      signal: ac.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(this._url, {
+        method: "GET",
+        headers: this._eventHeaders(),
+        signal: ac.signal,
+      });
+    } catch (e) {
+      if (!aborted) {
+        this._abortFn = null;
+      }
+      throw e;
+    }
     if (!res.ok || res.body === null) {
       this._abortFn = null;
+      if (res.status === 400 && this._lastEventId !== null) {
+        // A stale or evicted cursor cannot become valid by retrying it. Drop
+        // it so the resume scheduler's next attempt reopens a fresh stream.
+        this._lastEventId = null;
+      }
       throw new JsonRpcError(PARSE_ERROR, "events stream refused: HTTP " + res.status);
     }
     const reader = res.body.getReader();
@@ -271,16 +334,25 @@ export class FetchClientTransport extends ClientTransport {
             break;
           }
           const events = sse.feed(dec.decode(step.value, { stream: true }));
+          this._noteSseRetry(sse);
           for (let i = 0; i < events.length; i++) {
+            if (events[i].id !== null) {
+              this._lastEventId = events[i].id;
+            }
             await this._routeStreamEventData(events[i].data, timeoutMs);
           }
         }
         const tailText = dec.decode();
         if (tailText.length > 0) {
           sse.feed(tailText);
+          this._noteSseRetry(sse);
         }
         const tail = sse.end();
+        this._noteSseRetry(sse);
         for (let i = 0; i < tail.length; i++) {
+          if (tail[i].id !== null) {
+            this._lastEventId = tail[i].id;
+          }
           await this._routeStreamEventData(tail[i].data, timeoutMs);
         }
       } catch {
@@ -288,6 +360,7 @@ export class FetchClientTransport extends ClientTransport {
       }
       if (!aborted && this._abortFn !== null) {
         this._abortFn = null;
+        this._scheduleEventsReconnect(timeoutMs);
       }
     };
     void pump();
@@ -298,6 +371,9 @@ export class FetchClientTransport extends ClientTransport {
   }
 
   async _close(): Promise<void> {
+    this._eventsWanted = false;
+    this._lastEventId = null;
+    this._serverRetryMs = null;
     if (this._abortFn !== null) {
       this._abortFn();
       this._abortFn = null;

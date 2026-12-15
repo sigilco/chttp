@@ -38,6 +38,11 @@ export interface HttpClientOpts {
   rejectUnauthorized?: boolean;
   // Extra request headers (auth etc.).
   headers?: { [k: string]: string };
+  // Opt-in Streamable HTTP resumability: remember SSE event ids, reconnect a
+  // dropped standalone stream, and send Last-Event-ID on the replacement GET.
+  resumeEvents?: boolean;
+  // Delay between resume attempts. Default 1000ms.
+  reconnectDelayMs?: number;
 }
 
 function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
@@ -456,6 +461,11 @@ export class HttpClientTransport extends ClientTransport {
 
   _eventsSock: Socket | null;
   _eventsOpen: boolean;
+  _resumeEvents: boolean;
+  _reconnectDelayMs: number;
+  _lastEventId: string | null;
+  _eventsWanted: boolean;
+  _serverRetryMs: number | null;
 
   constructor(opts: HttpClientOpts) {
     super();
@@ -467,6 +477,12 @@ export class HttpClientTransport extends ClientTransport {
       opts.rejectUnauthorized === undefined ? true : opts.rejectUnauthorized;
     this._eventsSock = null;
     this._eventsOpen = false;
+    this._resumeEvents = opts.resumeEvents === true;
+    this._reconnectDelayMs =
+      opts.reconnectDelayMs === undefined ? 1000 : Math.max(1, Math.floor(opts.reconnectDelayMs));
+    this._lastEventId = null;
+    this._eventsWanted = false;
+    this._serverRetryMs = null;
   }
 
   sessionId(): string | null {
@@ -480,6 +496,9 @@ export class HttpClientTransport extends ClientTransport {
   clearSession(): void {
     this._sessionId = null;
     this._protocolVersion = null;
+    this._lastEventId = null;
+    this._eventsWanted = false;
+    this._serverRetryMs = null;
     this._eventsOpen = false;
     if (this._eventsSock !== null) {
       this._eventsSock.destroy();
@@ -575,6 +594,9 @@ export class HttpClientTransport extends ClientTransport {
 
   async _routeStreamEvents(events: SseEvent[], timeoutMs: number): Promise<void> {
     for (let i = 0; i < events.length; i++) {
+      if (events[i].id !== null) {
+        this._lastEventId = events[i].id;
+      }
       let msg: unknown;
       try {
         msg = JSON.parse(events[i].data);
@@ -596,7 +618,30 @@ export class HttpClientTransport extends ClientTransport {
   // Long-lived standalone GET stream: a second socket feeding an
   // incremental SSE decoder.
   openEvents(timeoutMs: number): Promise<void> {
+    this._eventsWanted = true;
     return this._openEvents(timeoutMs);
+  }
+
+  _noteSseRetry(sse: SseDecoder): void {
+    const retry = sse.retryMs();
+    if (retry !== null) {
+      this._serverRetryMs = retry;
+    }
+  }
+
+  _scheduleEventsReconnect(timeoutMs: number): void {
+    if (!this._resumeEvents || !this._eventsWanted) {
+      return;
+    }
+    const delayMs = this._serverRetryMs === null ? this._reconnectDelayMs : this._serverRetryMs;
+    setTimeout(() => {
+      if (!this._eventsWanted || this._eventsOpen || this._sessionId === null) {
+        return;
+      }
+      this._openEvents(timeoutMs).catch(() => {
+        this._scheduleEventsReconnect(timeoutMs);
+      });
+    }, delayMs);
   }
 
   async _openEvents(timeoutMs: number): Promise<void> {
@@ -622,6 +667,9 @@ export class HttpClientTransport extends ClientTransport {
       String(this._target.port) +
       "\r\naccept: text/event-stream\r\n";
     const extra = this._writeHeaders();
+    if (this._lastEventId !== null) {
+      extra["last-event-id"] = this._lastEventId;
+    }
     const keys = Object.keys(extra);
     for (let i = 0; i < keys.length; i++) {
       head += keys[i] + ": " + extra[keys[i]] + "\r\n";
@@ -634,10 +682,57 @@ export class HttpClientTransport extends ClientTransport {
     const chunker = new ChunkedDecoder();
     let headBuf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
     let headDone = false;
+    let headAccepted = false;
     let chunked = false;
+    let resolveHead: (() => void) | null = null;
+    let rejectHead: ((e: Error) => void) | null = null;
+    const headReady = new Promise<void>((resolve, reject) => {
+      resolveHead = resolve;
+      rejectHead = reject;
+    });
+    const finishHead = (): void => {
+      if (resolveHead !== null) {
+        resolveHead();
+        resolveHead = null;
+        rejectHead = null;
+      }
+    };
+    const failHead = (e: Error): void => {
+      if (rejectHead !== null) {
+        rejectHead(e);
+        resolveHead = null;
+        rejectHead = null;
+      }
+    };
     const feedSseText = (text: string): void => {
       if (text.length > 0) {
-        void this._routeStreamEvents(sse.feed(text), timeoutMs).catch(() => undefined);
+        const events = sse.feed(text);
+        this._noteSseRetry(sse);
+        void this._routeStreamEvents(events, timeoutMs).catch(() => undefined);
+      }
+    };
+    let streamFinished = false;
+    const finishEvents = (destroySocket: boolean): void => {
+      if (streamFinished) {
+        return;
+      }
+      streamFinished = true;
+      if (!headDone) {
+        failHead(new JsonRpcError(PARSE_ERROR, "events socket closed before response headers"));
+      }
+      this._eventsOpen = false;
+      if (this._eventsSock === sock) {
+        this._eventsSock = null;
+      }
+      feedSseText(bodyDec.decode());
+      const tail = sse.end();
+      this._noteSseRetry(sse);
+      void this._routeStreamEvents(tail, timeoutMs).catch(() => undefined);
+      if (headAccepted) {
+        this._scheduleEventsReconnect(timeoutMs);
+      }
+      if (destroySocket) {
+        sock.destroy();
       }
     };
     const feedBodyBytes = (bytes: Uint8Array): void => {
@@ -645,6 +740,9 @@ export class HttpClientTransport extends ClientTransport {
         const pieces = chunker.feed(bytes);
         for (let i = 0; i < pieces.length; i++) {
           feedSseText(bodyDec.decode(pieces[i], { stream: true }));
+        }
+        if (chunker.done()) {
+          finishEvents(true);
         }
       } else {
         feedSseText(bodyDec.decode(bytes, { stream: true }));
@@ -661,6 +759,20 @@ export class HttpClientTransport extends ClientTransport {
         const rest = headBuf.slice(idx + 4);
         headBuf = new Uint8Array(0);
         headDone = true;
+        this._captureSession(head.headers);
+        if (head.status < 200 || head.status >= 300) {
+          if (head.status === 400 && this._lastEventId !== null) {
+            // A stale or evicted cursor cannot become valid by retrying it.
+            this._lastEventId = null;
+          }
+          failHead(
+            new HttpTransportError(head.status, "events stream refused: HTTP " + head.status),
+          );
+          sock.destroy();
+          return;
+        }
+        headAccepted = true;
+        finishHead();
         const te = head.headers["transfer-encoding"];
         chunked = typeof te === "string" && te.toLowerCase().indexOf("chunked") >= 0;
         if (rest.length > 0) {
@@ -670,11 +782,15 @@ export class HttpClientTransport extends ClientTransport {
       }
       feedBodyBytes(chunk);
     });
-    sock.on("close", () => {
-      this._eventsOpen = false;
-      feedSseText(bodyDec.decode());
-      void this._routeStreamEvents(sse.end(), timeoutMs).catch(() => undefined);
+    sock.on("error", (e: Error) => {
+      if (!headDone) {
+        failHead(e);
+      }
     });
+    sock.on("close", () => {
+      finishEvents(false);
+    });
+    await headReady;
   }
 
   close(): Promise<void> {
@@ -682,6 +798,9 @@ export class HttpClientTransport extends ClientTransport {
   }
 
   async _close(): Promise<void> {
+    this._eventsWanted = false;
+    this._lastEventId = null;
+    this._serverRetryMs = null;
     this._eventsOpen = false;
     if (this._eventsSock !== null) {
       this._eventsSock.destroy();

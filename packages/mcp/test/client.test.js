@@ -2,7 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { Server, progressNotification } from "../dist/esm/index.js";
+import {
+  MemoryEventStore,
+  Server,
+  StreamableHttpTransport,
+  progressNotification,
+} from "../dist/esm/index.js";
 import {
   Client,
   ClientToolError,
@@ -224,6 +229,9 @@ test("SseDecoder parses frames incrementally", () => {
   assert.equal(ev[0].data, "a\nb");
   assert.equal(ev[1].event, "e");
   assert.equal(ev[1].id, "9");
+  assert.equal(d.retryMs(), null);
+  assert.equal(d.feed("retry: 25\n\n").length, 0);
+  assert.equal(d.retryMs(), 25);
   assert.equal(decodeSseEvents("data: z\n\n").length, 1);
 });
 
@@ -355,6 +363,13 @@ async function withInteractiveReverseServer(fn) {
         sid: req.headers["mcp-session-id"],
       });
       res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (req.method === "GET") {
+      // This fixture exercises reverse delivery on POST response streams and
+      // deliberately does not implement the optional standalone GET stream.
+      res.writeHead(405);
       res.end();
       return;
     }
@@ -520,6 +535,145 @@ for (const [label, make] of [
       assert.equal(deletePost.proto, "2025-06-18");
       assert.equal(deletePost.sid, "sess-reverse");
     });
+  });
+}
+
+async function waitUntil(check, timeoutMs) {
+  const start = Date.now();
+  for (;;) {
+    if (check()) {
+      return;
+    }
+    if (Date.now() - start > timeoutMs) {
+      throw new Error("timed out waiting for condition");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function withStreamingMcpServer(transport, fn) {
+  const gets = [];
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    if (req.method === "GET") {
+      gets.push({ lastEventId: req.headers["last-event-id"] ?? null });
+    }
+    const web = new Request("http://x" + req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks),
+    });
+    const out = await transport.handle(web);
+    res.statusCode = out.status;
+    out.headers.forEach((v, k) => res.setHeader(k, v));
+    // SSE clients (correctly) wait for response headers; without an explicit
+    // flush node:http holds them until the first event byte.
+    res.flushHeaders();
+    if (!out.body) {
+      res.end();
+      return;
+    }
+    const reader = out.body.getReader();
+    try {
+      for (;;) {
+        const step = await reader.read();
+        if (step.done) {
+          break;
+        }
+        res.write(Buffer.from(step.value));
+      }
+    } catch {
+      // Client disconnects end the pump; response teardown is best-effort.
+    }
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/mcp`;
+  try {
+    await fn(url, gets);
+  } finally {
+    srv.close();
+  }
+}
+
+for (const [label, make] of [
+  ["fetch", (url) => new FetchClientTransport({ url, resumeEvents: true, reconnectDelayMs: 10 })],
+  [
+    "net/tls http",
+    (url) => new HttpClientTransport({ url, resumeEvents: true, reconnectDelayMs: 10 }),
+  ],
+]) {
+  test(`server reverse requests survive standalone SSE reconnect over ${label}`, async () => {
+    const server = new Server({ name: "resume-e2e", version: "1", emitJsonSchema: emit });
+    const store = new MemoryEventStore();
+    const transport = new StreamableHttpTransport(server, {
+      eventStore: store,
+      retryIntervalMs: 20,
+    });
+    await withStreamingMcpServer(transport, async (url, gets) => {
+      const tr = make(url);
+      const c = new Client({ name: "resume-c", version: "0", transport: tr });
+      c.onServerRequest(async (n) => {
+        if (n.method === "roots/list") {
+          return { jsonrpc: "2.0", id: n.id, result: { roots: [] } };
+        }
+        return { jsonrpc: "2.0", id: n.id, result: {} };
+      });
+      await c.connect();
+      await waitUntil(() => tr._serverRetryMs === 20, 500);
+      const sid = tr.sessionId();
+      assert.equal(typeof sid, "string");
+      assert.deepEqual(await server.request(sid, "ping", {}, { timeoutMs: 1000 }), {});
+      assert.equal(store._ids.length, 1);
+      const firstEventId = store._ids[0];
+
+      transport._sessions[0].end();
+      await waitUntil(() => transport._sessions.length === 1, 500);
+      assert.equal(gets.length >= 2, true);
+      assert.equal(gets[1].lastEventId, firstEventId);
+
+      assert.deepEqual(await server.request(sid, "roots/list", {}, { timeoutMs: 1000 }), {
+        roots: [],
+      });
+      await c.close();
+    });
+  });
+}
+
+test("fetch events stream network failure clears the in-flight state", async () => {
+  const probe = createServer();
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+  const port = probe.address().port;
+  await new Promise((r) => probe.close(r));
+  const tr = new FetchClientTransport({
+    url: `http://127.0.0.1:${port}/mcp`,
+    resumeEvents: true,
+    reconnectDelayMs: 10,
+  });
+  tr._eventsWanted = true;
+  await assert.rejects(tr._openEvents(200));
+  assert.equal(tr._abortFn, null);
+});
+
+for (const [label, make] of [
+  ["fetch", (url) => new FetchClientTransport({ url })],
+  ["net/tls http", (url) => new HttpClientTransport({ url })],
+]) {
+  test(`a rejected resume cursor is dropped before the next reconnect over ${label}`, async () => {
+    const srv = createServer((req, res) => {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const tr = make(`http://127.0.0.1:${srv.address().port}/mcp`);
+      tr._lastEventId = "stale-cursor";
+      await assert.rejects(tr._openEvents(1000));
+      assert.equal(tr._lastEventId, null);
+    } finally {
+      srv.close();
+    }
   });
 }
 

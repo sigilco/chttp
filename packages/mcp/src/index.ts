@@ -9,7 +9,17 @@
 // for args, an injected JsonSchemaEmitter for protocol-required draft
 // 2020-12 output — means the package ships zero validator dependencies.
 
-export { PROTOCOL_VERSION, Server, SinkEntry, ToolCtx, ResCtx, PromptCtx } from "./server.ts";
+export {
+  PROTOCOL_VERSION,
+  Server,
+  SinkEntry,
+  ReverseSinkEntry,
+  ToolCtx,
+  ResCtx,
+  PromptCtx,
+} from "./server.ts";
+
+export { MemoryEventStore } from "./eventStore.ts";
 
 export { tool, resource, prompt } from "./register.ts";
 
@@ -59,6 +69,8 @@ export type {
   Annotations,
   CallToolResult,
   ContentBlock,
+  EventReplaySend,
+  EventStore,
   InferOutput,
   JsonRpcErrorObject,
   JsonRpcRequest,
@@ -78,6 +90,7 @@ export type {
   ResourceOpts,
   ServerCapabilities,
   ServerOpts,
+  ServerRequestOpts,
   StandardSchemaV1,
   StreamableHttpOpts,
   ToolContext,

@@ -17,9 +17,15 @@
 
 import { randomUUID } from "node:crypto";
 import { errorFor, isNotification, parseBody, parseResponseValue } from "../jsonrpc.ts";
-import { PROTOCOL_VERSION, Server, type SinkEntry } from "../server.ts";
-import type { JsonRpcRequest, JsonRpcResponse, StreamableHttpOpts, Transport } from "../types.ts";
-import { encodeSseEvent } from "./sse.ts";
+import { PROTOCOL_VERSION, Server, type ReverseSinkEntry, type SinkEntry } from "../server.ts";
+import type {
+  EventReplaySend,
+  JsonRpcRequest,
+  JsonRpcResponse,
+  StreamableHttpOpts,
+  Transport,
+} from "../types.ts";
+import { encodeSseEvent, encodeSseRetry } from "./sse.ts";
 
 const JSON_CT = "application/json";
 const SSE_CT = "text/event-stream; charset=utf-8";
@@ -125,10 +131,23 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
   // ids; sessionless stateless calls remain supported when no header is sent.
   _activeSessionIds: string[];
   _sink: SinkEntry;
+  _reverseSink: ReverseSinkEntry;
   _closed: boolean;
   _enc: TextEncoder;
   _allowedOrigins: string[];
   _originsConfigured: boolean;
+  _storeEvent: ((streamId: string, messageJson: string) => Promise<string>) | null;
+  _replayEventsAfter:
+    | ((lastEventId: string, send: EventReplaySend) => Promise<string | null>)
+    | null;
+  _retryIntervalMs: number | null;
+  _queueSessionIds: string[];
+  _queueJsons: string[];
+  _queueEventIds: (string | null)[];
+  _queueShouldStore: boolean[];
+  _queueResolves: ((value: boolean) => void)[];
+  _queueRejects: ((error: unknown) => void)[];
+  _queueRunning: boolean;
 
   constructor(server: Server, opts?: StreamableHttpOpts) {
     this._server = server;
@@ -154,6 +173,13 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     }
     this._sessions = [];
     this._activeSessionIds = [];
+    this._queueSessionIds = [];
+    this._queueJsons = [];
+    this._queueEventIds = [];
+    this._queueShouldStore = [];
+    this._queueResolves = [];
+    this._queueRejects = [];
+    this._queueRunning = false;
     this._closed = false;
     this._enc = new TextEncoder();
     // One sink per transport: server-side progress/log broadcasts fan out to
@@ -161,16 +187,184 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     this._sink = server.registerSink((json: string): void => {
       this._fanout(json);
     });
+    this._reverseSink = server.registerReverseChannel(
+      (sessionId: string, req: JsonRpcRequest): Promise<boolean> => {
+        return this._deliverServerRequest(sessionId, req);
+      },
+    );
+    const eventStore =
+      opts !== undefined && opts.eventStore !== undefined && opts.eventStore !== null
+        ? opts.eventStore
+        : null;
+    if (eventStore === null) {
+      this._storeEvent = null;
+      this._replayEventsAfter = null;
+    } else {
+      // Store closures rather than the function-bearing user object itself;
+      // function-bearing records are outside the scriptc class-field subset.
+      this._storeEvent = function (streamId: string, messageJson: string): Promise<string> {
+        return eventStore.storeEvent(streamId, messageJson);
+      };
+      this._replayEventsAfter = function (
+        lastEventId: string,
+        send: EventReplaySend,
+      ): Promise<string | null> {
+        return eventStore.replayEventsAfter(lastEventId, send);
+      };
+    }
+    this._retryIntervalMs =
+      opts !== undefined && opts.retryIntervalMs !== undefined ? opts.retryIntervalMs : null;
+  }
+
+  _findOpenSession(sessionId: string): SseSession | null {
+    for (let i = 0; i < this._sessions.length; i++) {
+      const s = this._sessions[i];
+      if (s.id === sessionId && s.open && s.push !== null) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  _writeRawEventForId(sessionId: string, json: string, eventId: string | null): boolean {
+    const session = this._findOpenSession(sessionId);
+    if (session === null) {
+      return false;
+    }
+    if (session.push !== null) {
+      try {
+        session.push(encodeSseEvent(json, null, eventId));
+      } catch {
+        this._dropSession(session);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Serializes event writes per transport. Event-store latency otherwise
+  // reorders concurrent fan-out even though each individual write is stored
+  // before it is pushed. Replayed frames share the same queue with
+  // shouldStore=false so replay cannot recursively duplicate its own events.
+  _enqueueEvent(
+    sessionId: string,
+    json: string,
+    eventId: string | null,
+    shouldStore: boolean,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      this._queueSessionIds.push(sessionId);
+      this._queueJsons.push(json);
+      this._queueEventIds.push(eventId);
+      this._queueShouldStore.push(shouldStore);
+      this._queueResolves.push(resolve);
+      this._queueRejects.push(reject);
+      void this._drainEventQueue();
+    });
+  }
+
+  async _drainEventQueue(): Promise<void> {
+    if (this._queueRunning) {
+      return;
+    }
+    this._queueRunning = true;
+    while (this._queueSessionIds.length > 0) {
+      const sessionId = this._queueSessionIds[0];
+      const json = this._queueJsons[0];
+      const eventId = this._queueEventIds[0];
+      const shouldStore = this._queueShouldStore[0];
+      const resolve = this._queueResolves[0];
+      const reject = this._queueRejects[0];
+      this._queueSessionIds.splice(0, 1);
+      this._queueJsons.splice(0, 1);
+      this._queueEventIds.splice(0, 1);
+      this._queueShouldStore.splice(0, 1);
+      this._queueResolves.splice(0, 1);
+      this._queueRejects.splice(0, 1);
+      try {
+        if (shouldStore) {
+          resolve(await this._writeEventForId(sessionId, json));
+        } else {
+          resolve(this._writeRawEventForId(sessionId, json, eventId));
+        }
+      } catch (e) {
+        reject(e);
+      }
+    }
+    this._queueRunning = false;
+  }
+
+  _queueEventForId(sessionId: string, json: string): Promise<boolean> {
+    return this._enqueueEvent(sessionId, json, null, true);
+  }
+
+  _queueReplayForId(sessionId: string, json: string, eventId: string): Promise<boolean> {
+    return this._enqueueEvent(sessionId, json, eventId, false);
+  }
+
+  // Writes one standalone-stream event. With an event store, persistence is
+  // intentionally store-before-write: a disconnected client can replay the
+  // event after reconnecting with Last-Event-ID, matching the reference SDK's
+  // resumability ordering. Push failures are treated as a disconnect, not as
+  // a store failure.
+  async _writeEventForId(sessionId: string, json: string): Promise<boolean> {
+    let eventId: string | null = null;
+    if (this._storeEvent !== null) {
+      eventId = await this._storeEvent(sessionId, json);
+    }
+    const session = this._findOpenSession(sessionId);
+    if (session === null) {
+      return eventId !== null;
+    }
+    let wrote = false;
+    if (session.push !== null) {
+      try {
+        session.push(encodeSseEvent(json, null, eventId));
+        wrote = true;
+      } catch {
+        this._dropSession(session);
+      }
+    }
+    return eventId !== null || wrote;
+  }
+
+  _addUniqueId(ids: string[], id: string): void {
+    let found = false;
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] === id) {
+        found = true;
+      }
+    }
+    if (!found) {
+      ids.push(id);
+    }
   }
 
   _fanout(json: string): void {
-    const frame = encodeSseEvent(json, null, null);
+    const ids: string[] = [];
     for (let i = 0; i < this._sessions.length; i++) {
-      const s = this._sessions[i];
-      if (s.open && s.push !== null) {
-        s.push(frame);
+      if (this._sessions[i].open) {
+        this._addUniqueId(ids, this._sessions[i].id);
       }
     }
+    // Offline initialized sessions are included only when an event store can
+    // retain the event for replay; otherwise the write reports false and is
+    // ignored for this notification fanout.
+    if (this._storeEvent !== null) {
+      for (let i = 0; i < this._activeSessionIds.length; i++) {
+        this._addUniqueId(ids, this._activeSessionIds[i]);
+      }
+    }
+    for (let i = 0; i < ids.length; i++) {
+      void this._queueEventForId(ids[i], json).catch(() => undefined);
+    }
+  }
+
+  async _deliverServerRequest(sessionId: string, req: JsonRpcRequest): Promise<boolean> {
+    if (!this._hasHttpSession(sessionId)) {
+      return false;
+    }
+    return this._queueEventForId(sessionId, JSON.stringify(req));
   }
 
   _makeSessionId(): string {
@@ -236,14 +430,22 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
   }
 
   // Transport-seam progress push: sessionId targets one session, null
-  // broadcasts to all open sessions on this transport.
+  // broadcasts to all open sessions on this transport. Stored delivery keeps
+  // the same session scoping when resumability is enabled.
   async pushProgress(sessionId: string | null, n: JsonRpcRequest): Promise<void> {
-    const frame = encodeSseEvent(JSON.stringify(n), null, null);
+    const json = JSON.stringify(n);
+    if (sessionId !== null) {
+      await this._queueEventForId(sessionId, json);
+      return;
+    }
+    const ids: string[] = [];
     for (let i = 0; i < this._sessions.length; i++) {
-      const s = this._sessions[i];
-      if (s.open && s.push !== null && (sessionId === null || s.id === sessionId)) {
-        s.push(frame);
+      if (this._sessions[i].open) {
+        this._addUniqueId(ids, this._sessions[i].id);
       }
+    }
+    for (let i = 0; i < ids.length; i++) {
+      await this._queueEventForId(ids[i], json);
     }
   }
 
@@ -253,8 +455,13 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     }
     this._closed = true;
     this._sink.open = false;
+    this._reverseSink.open = false;
+    const sessions: SseSession[] = [];
     for (let i = 0; i < this._sessions.length; i++) {
-      const s = this._sessions[i];
+      sessions.push(this._sessions[i]);
+    }
+    for (let i = 0; i < sessions.length; i++) {
+      const s = sessions[i];
       s.open = false;
       if (s.end !== null) {
         s.end();
@@ -325,6 +532,7 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     const body = await req.text();
     const byteLen = this._enc.encode(body).length;
     let rpcReq: JsonRpcRequest | null = null;
+    let wireResponse: JsonRpcResponse | null = null;
     let parseError: unknown = null;
     let responseOnlyPost = false;
     if (byteLen <= this._maxBodyBytes) {
@@ -336,7 +544,10 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
         syntactic = false;
       }
       try {
-        if (syntactic && parseResponseValue(raw) !== null) {
+        if (syntactic) {
+          wireResponse = parseResponseValue(raw);
+        }
+        if (syntactic && wireResponse !== null) {
           responseOnlyPost = true;
         } else {
           rpcReq = parseBody(body);
@@ -370,8 +581,11 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     }
     if (responseOnlyPost) {
       // Reverse-channel responses are control-plane input, not invocations.
-      // This server does not yet originate server-to-client requests, so an
-      // unsolicited response is accepted and ignored per Streamable HTTP.
+      // Matching responses resolve Server.request waiters; unsolicited ones
+      // are still accepted and ignored per Streamable HTTP.
+      if (wireResponse !== null && sessionId !== null) {
+        this._server._receiveReverseResponse(wireResponse, sessionId);
+      }
       return emptyResponse(202, sessionId);
     }
     if (rpcReq === null) {
@@ -401,44 +615,93 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
     return Promise.resolve(emptyResponse(202, sessionId));
   }
 
-  _get(req: Request): Promise<Response> {
+  async _get(req: Request): Promise<Response> {
     const headerSession = this._sessionHeader(req);
     if (headerSession !== null && !this._hasHttpSession(headerSession)) {
-      return Promise.resolve(this._unknownSession(headerSession));
+      return this._unknownSession(headerSession);
+    }
+    if (!this._allowSseGet) {
+      return methodNotAllowed("POST, DELETE");
     }
     // Sessionless event streams remain useful for stateless/test servers;
     // initialize-created clients send their logical id and share it here.
     const sessionId = headerSession === null ? this._makeSessionId() : headerSession;
-    if (!this._allowSseGet) {
-      return Promise.resolve(methodNotAllowed("POST, DELETE"));
+    if (this._findOpenSession(sessionId) !== null) {
+      return new Response(
+        JSON.stringify({
+          error: "Conflict: only one standalone SSE stream is allowed per session",
+        }),
+        { status: 409, headers: { "content-type": JSON_CT, [SESSION_HEADER]: sessionId } },
+      );
     }
     const session = new SseSession(sessionId);
     this._sessions.push(session);
     const enc = this._enc;
+    const transport = this;
     const rs = new ReadableStream<Uint8Array>({
       start(c: ReadableStreamDefaultController<Uint8Array>): void {
         session.push = function (data: string): void {
           c.enqueue(enc.encode(data));
         };
         session.end = function (): void {
-          c.close();
+          try {
+            c.close();
+          } catch {
+            // Close is idempotent from the transport's point of view; the
+            // controller may already be closed or errored by the client.
+          }
+          transport._dropSession(session);
         };
       },
       cancel: (): void => {
         this._dropSession(session);
       },
     });
-    return Promise.resolve(
-      new Response(rs, {
-        status: 200,
-        headers: {
-          "content-type": SSE_CT,
-          "cache-control": "no-cache, no-transform",
-          "x-accel-buffering": "no",
-          [SESSION_HEADER]: sessionId,
-        },
-      }),
-    );
+    if (this._retryIntervalMs !== null && session.push !== null) {
+      session.push(encodeSseRetry(this._retryIntervalMs));
+    }
+
+    // Resumability is opt-in through eventStore. Replays are written before
+    // the response is returned; because the transport stores events as JSON
+    // text, replay can copy the payload verbatim and attach the original
+    // opaque event id without deserialize/serialize drift.
+    const lastEventId = req.headers.get("last-event-id");
+    if (lastEventId !== null && lastEventId !== "" && this._replayEventsAfter !== null) {
+      const sendReplay: EventReplaySend = (eventId: string, messageJson: string): Promise<void> => {
+        return this._queueReplayForId(sessionId, messageJson, eventId).then(() => undefined);
+      };
+      let replayStreamId: string | null = null;
+      let replayFailed = false;
+      try {
+        replayStreamId = await this._replayEventsAfter(lastEventId, sendReplay);
+      } catch {
+        replayFailed = true;
+      }
+      if (replayFailed || replayStreamId === null || replayStreamId !== sessionId) {
+        if (session.end !== null) {
+          try {
+            session.end();
+          } catch {
+            // The controller may already be closed while an error response is formed.
+          }
+        }
+        this._dropSession(session);
+        return new Response(JSON.stringify({ error: "Cannot resume from Last-Event-ID" }), {
+          status: 400,
+          headers: { "content-type": JSON_CT, [SESSION_HEADER]: sessionId },
+        });
+      }
+    }
+
+    return new Response(rs, {
+      status: 200,
+      headers: {
+        "content-type": SSE_CT,
+        "cache-control": "no-cache, no-transform",
+        "x-accel-buffering": "no",
+        [SESSION_HEADER]: sessionId,
+      },
+    });
   }
 
   _dropSession(session: SseSession): void {

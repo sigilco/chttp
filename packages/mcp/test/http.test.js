@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { Server, StreamableHttpTransport, tool } from "../dist/esm/index.js";
+import { MemoryEventStore, Server, StreamableHttpTransport, tool } from "../dist/esm/index.js";
 import { echoSchema, emit } from "./helpers.js";
 
 function makeServer() {
@@ -277,6 +277,175 @@ test("close() ends sessions and stops the fan-out", async () => {
   assert.equal(ended, true);
   assert.equal(s.open, false);
   assert.equal(transport._sink.open, false);
+});
+
+async function initSession(transport) {
+  const init = await transport.handle(
+    REQ("POST", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })),
+  );
+  assert.equal(init.status, 200);
+  return init.headers.get("mcp-session-id");
+}
+
+async function readSseFrame(reader) {
+  const step = await reader.read();
+  assert.equal(step.done, false);
+  return new TextDecoder().decode(step.value);
+}
+
+function parseSseFrame(frame) {
+  const id = frame.match(/^id: (.+)$/m)?.[1] ?? null;
+  const data = frame.match(/^data: (.+)$/m)?.[1] ?? "";
+  return { id, message: JSON.parse(data) };
+}
+
+test("server-initiated requests stream to the client and correlate its POSTed response", async () => {
+  const server = makeServer();
+  const transport = new StreamableHttpTransport(server, { eventStore: new MemoryEventStore() });
+  const sid = await initSession(transport);
+  const stream = await transport.handle(REQ("GET", null, "", { "mcp-session-id": sid }));
+  assert.equal(stream.status, 200);
+  const reader = stream.body.getReader();
+
+  const pending = server.request(sid, "ping", {}, { timeoutMs: 1000 });
+  const frame = parseSseFrame(await readSseFrame(reader));
+  assert.ok(frame.id);
+  assert.equal(frame.message.method, "ping");
+  assert.equal(typeof frame.message.id, "string");
+
+  const answer = await transport.handle(
+    REQ(
+      "POST",
+      JSON.stringify({ jsonrpc: "2.0", id: frame.message.id, result: { pong: true } }),
+      "",
+      { "mcp-session-id": sid },
+    ),
+  );
+  assert.equal(answer.status, 202);
+  assert.deepEqual(await pending, { pong: true });
+  await reader.cancel();
+});
+
+test("eventStore replays a missed server request after Last-Event-ID and rejects bad resume cursors", async () => {
+  const server = makeServer();
+  const store = new MemoryEventStore();
+  const transport = new StreamableHttpTransport(server, { eventStore: store });
+  const sid = await initSession(transport);
+  const firstStream = await transport.handle(REQ("GET", null, "", { "mcp-session-id": sid }));
+  const firstReader = firstStream.body.getReader();
+
+  const firstPending = server.request(sid, "ping", {}, { timeoutMs: 1000 });
+  const first = parseSseFrame(await readSseFrame(firstReader));
+  await transport.handle(
+    REQ("POST", JSON.stringify({ jsonrpc: "2.0", id: first.message.id, result: {} }), "", {
+      "mcp-session-id": sid,
+    }),
+  );
+  await firstPending;
+  await firstReader.cancel();
+
+  const secondPending = server.request(sid, "roots/list", {}, { timeoutMs: 1000 });
+  // Let the asynchronous store-before-write publish before reconnecting.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(store._ids.length, 2);
+
+  const bad = await transport.handle(
+    REQ("GET", null, "", { "mcp-session-id": sid, "last-event-id": "unknown-event" }),
+  );
+  assert.equal(bad.status, 400);
+
+  const resumed = await transport.handle(
+    REQ("GET", null, "", { "mcp-session-id": sid, "last-event-id": first.id }),
+  );
+  assert.equal(resumed.status, 200);
+  const resumedReader = resumed.body.getReader();
+  const replayed = parseSseFrame(await readSseFrame(resumedReader));
+  assert.notEqual(replayed.id, first.id);
+  assert.equal(replayed.message.method, "roots/list");
+  await transport.handle(
+    REQ(
+      "POST",
+      JSON.stringify({ jsonrpc: "2.0", id: replayed.message.id, result: { roots: [] } }),
+      "",
+      { "mcp-session-id": sid },
+    ),
+  );
+  assert.deepEqual(await secondPending, { roots: [] });
+  await resumedReader.cancel();
+});
+
+test("event writes stay stream-ordered when store latency varies", async () => {
+  const server = makeServer();
+  const backing = new MemoryEventStore();
+  const store = {
+    storeEvent: async (streamId, messageJson) => {
+      if (messageJson.includes("first")) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return backing.storeEvent(streamId, messageJson);
+    },
+    replayEventsAfter: (lastEventId, send) => backing.replayEventsAfter(lastEventId, send),
+  };
+  const transport = new StreamableHttpTransport(server, { eventStore: store });
+  const sid = await initSession(transport);
+  const stream = await transport.handle(REQ("GET", null, "", { "mcp-session-id": sid }));
+  const reader = stream.body.getReader();
+
+  server._broadcast({
+    jsonrpc: "2.0",
+    method: "notifications/message",
+    params: { text: "first" },
+  });
+  server._broadcast({
+    jsonrpc: "2.0",
+    method: "notifications/message",
+    params: { text: "second" },
+  });
+
+  const first = parseSseFrame(await readSseFrame(reader));
+  const second = parseSseFrame(await readSseFrame(reader));
+  assert.equal(first.message.params.text, "first");
+  assert.equal(second.message.params.text, "second");
+  await reader.cancel();
+});
+
+test("a failed live write reports undelivered unless the event was stored", async () => {
+  const transport = new StreamableHttpTransport(makeServer());
+  const sid = await initSession(transport);
+  const throwing = {
+    id: sid,
+    open: true,
+    push: () => {
+      throw new Error("client disconnected");
+    },
+    end: null,
+  };
+  transport._sessions.push(throwing);
+  assert.equal(await transport._writeEventForId(sid, "{}"), false);
+  assert.equal(transport._sessions.includes(throwing), false);
+
+  const stored = new StreamableHttpTransport(makeServer(), { eventStore: new MemoryEventStore() });
+  const storedSid = await initSession(stored);
+  const storedThrowing = {
+    id: storedSid,
+    open: true,
+    push: () => {
+      throw new Error("client disconnected");
+    },
+    end: null,
+  };
+  stored._sessions.push(storedThrowing);
+  assert.equal(await stored._writeEventForId(storedSid, "{}"), true);
+});
+
+test("a second concurrent standalone SSE stream for the same session is a conflict", async () => {
+  const transport = new StreamableHttpTransport(makeServer());
+  const sid = await initSession(transport);
+  const first = await transport.handle(REQ("GET", null, "", { "mcp-session-id": sid }));
+  assert.equal(first.status, 200);
+  const second = await transport.handle(REQ("GET", null, "", { "mcp-session-id": sid }));
+  assert.equal(second.status, 409);
+  await first.body.cancel();
 });
 
 test("end-to-end over a real node:http server", async () => {

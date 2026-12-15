@@ -4,7 +4,14 @@
 // then prints an SSE progress frame — end-to-end proof that dispatch,
 // validation, wrapping, and the SSE encoder all lower and run natively.
 
-import { encodeSseEvent, errorFor, parseBody, progressNotification, Server } from "../src/index.ts";
+import {
+  encodeSseEvent,
+  errorFor,
+  MemoryEventStore,
+  parseBody,
+  progressNotification,
+  Server,
+} from "../src/index.ts";
 import type { StandardSchemaV1 } from "../src/index.ts";
 
 function echoSchema(): StandardSchemaV1 {
@@ -37,6 +44,36 @@ server.tool(
 );
 
 const raw: string = process.argv.length > 2 ? process.argv[2] : "";
+if (process.argv.length > 3 && process.argv[3] === "reverse") {
+  server.registerReverseChannel(async function (sessionId, reverseReq) {
+    server._receiveReverseResponse(
+      {
+        jsonrpc: "2.0",
+        id: reverseReq.id === undefined || reverseReq.id === null ? null : reverseReq.id,
+        result: { ok: true },
+      },
+      sessionId,
+    );
+    return true;
+  });
+  const reverseOut = await server.request("sess", "ping", {}, { timeoutMs: 1000 });
+  const store = new MemoryEventStore(4);
+  const firstId = await store.storeEvent("sess", "{}");
+  await store.storeEvent("sess", "{}");
+  let replayed = 0;
+  const replayStream = await store.replayEventsAfter(firstId, async function () {
+    replayed += 1;
+  });
+  console.log(
+    "reverse-smoke: " +
+      JSON.stringify(reverseOut) +
+      " replay:" +
+      String(replayed) +
+      " stream:" +
+      String(replayStream),
+  );
+  process.exit(0);
+}
 // "envelope" mode answers a parse failure on id null instead of throwing
 // (the shape every transport sends); it aborted before JsonRpcResponse.id
 // admitted null.

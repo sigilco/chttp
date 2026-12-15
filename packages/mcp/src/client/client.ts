@@ -86,6 +86,7 @@ export class Client implements AsyncDisposable {
   _init: InitializeResult | null;
   _notifHandlers: NotificationHandler[];
   _progressHandlers: NotificationHandler[];
+  _serverRequestWanted: boolean;
 
   constructor(opts: ClientOpts) {
     this._name = String(opts.name);
@@ -98,6 +99,7 @@ export class Client implements AsyncDisposable {
     this._init = null;
     this._notifHandlers = [];
     this._progressHandlers = [];
+    this._serverRequestWanted = false;
     this._transport.setOnNotification((n: JsonRpcRequest): void => {
       this._routeNotification(n);
     });
@@ -132,6 +134,11 @@ export class Client implements AsyncDisposable {
     await this._notify("notifications/initialized", {});
     if (this._progressHandlers.length > 0 || this._notifHandlers.length > 0) {
       await this._transport.openEvents(this._timeoutMs);
+    } else if (this._serverRequestWanted) {
+      // Reverse requests may also arrive on individual POST response streams.
+      // A server without the optional standalone GET stream must not fail the
+      // whole initialize handshake for that case.
+      await this._transport.openEvents(this._timeoutMs).catch(() => undefined);
     }
     return this._init;
   }
@@ -413,7 +420,11 @@ export class Client implements AsyncDisposable {
   // roots/list, sampling/createMessage, or elicitation/create). One handler
   // dispatches by method; without one the transport answers ping and Method not found otherwise.
   onServerRequest(h: ServerRequestHandler): this {
+    this._serverRequestWanted = true;
     this._transport.setOnServerRequest(h);
+    if (this._connected) {
+      void this._transport.openEvents(this._timeoutMs).catch(() => undefined);
+    }
     return this;
   }
 
