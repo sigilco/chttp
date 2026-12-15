@@ -1,5 +1,12 @@
 # @chttp/ws
 
+## 0.6.0
+
+### Patch Changes
+
+- Updated dependencies:
+  - @chttp/router@0.6.0
+
 ## 0.5.0
 
 ### Patch Changes

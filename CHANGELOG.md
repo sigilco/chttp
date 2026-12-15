@@ -3,6 +3,25 @@
 ## Unreleased
 
 <!-- release:start -->
+## 0.6.0
+
+### Features
+
+- **@chttp/mcp:** Add server-initiated Streamable HTTP requests through `server.request(sessionId, ...)`, with client-side reverse responses on both HTTP transports, JSON-RPC correlation, timeouts, and error propagation.
+- **@chttp/mcp:** Add resumable standalone SSE streams behind the `EventStore` seam: store-before-write persistence, `Last-Event-ID` replay, bounded `MemoryEventStore`, one active stream per session, and server `retry:` guidance. Clients reconnect with the cursor, discard rejected cursors, and start a new initialize session after session expiry.
+- **@chttp/mcp:** Complete the client session lifecycle around initialize-created `Mcp-Session-Id` state, negotiated protocol-version headers, session `DELETE`, 404 recovery, bare GET SSE streams, incremental SSE/chunked decoding, and `callToolRaw()` for relays that must preserve foreign result fields verbatim.
+
+### Fixes
+
+- **@chttp/router, @chttp/unplugin:** Match non-ASCII and percent-encoded static route segments consistently in runtime and lowered dispatch, including case-insensitive percent triplets in generated matchers. Correct the fetchShim host guidance and bench adapters for real request bodies and repeated `Set-Cookie` headers.
+
+### MCP Streamable HTTP limits
+
+- The server implementation does not produce SSE streams on individual POST responses; request-related server traffic uses the standalone GET stream. POST-stream resumability is therefore outside the event store.
+- Distributed deployments need sticky routing and a durable custom `EventStore`; the included `MemoryEventStore` is process-local.
+- JSON-RPC batching remains rejected, and `Accept` negotiation is not fully enforced. See `packages/mcp/docs/streamable-http-coverage.md` for the exact coverage matrix.
+<!-- release:end -->
+
 ## 0.5.0
 
 ### Features
@@ -14,7 +33,6 @@
 ### Fixes
 
 - **@chttp/unplugin:** Answer `c.rawJson('<literal>')` handlers from the static-send fast path, like `c.json`, `c.text` and `c.html` literals.
-<!-- release:end -->
 
 ## 0.4.1
 

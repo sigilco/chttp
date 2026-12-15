@@ -1,5 +1,18 @@
 # @chttp/mcp
 
+## 0.6.0
+
+### Minor Changes
+
+- Add server-initiated Streamable HTTP requests, resumable SSE streams, and client reconnect/retry handling.
+
+- Add MCP reverse-request handling, Streamable HTTP session lifecycle support, and raw tool result relaying
+
+### Patch Changes
+
+- Updated dependencies:
+  - @chttp/router@0.6.0
+
 ## 0.5.0
 
 ### Minor Changes
