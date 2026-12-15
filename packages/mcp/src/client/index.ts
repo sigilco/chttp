@@ -8,7 +8,7 @@
 // `~standard.validate`. No Proxy — scriptc can't lower dynamic interception.
 
 export { Client } from "./client.ts";
-export { ClientToolError, ClientValidationError } from "./errors.ts";
+export { ClientToolError, ClientValidationError, HttpTransportError } from "./errors.ts";
 export { FetchClientTransport } from "./fetch.ts";
 export { HttpClientTransport, responseFromBody } from "./http.ts";
 export { decodeSseEvents, SseDecoder } from "./sse.ts";
@@ -16,7 +16,9 @@ export {
   connectTarget,
   connectTcp,
   connectTls,
+  ChunkedDecoder,
   dechunk,
+  httpRequest,
   HttpTarget,
   parseHttpTarget,
   parseHttpResponse,
@@ -24,7 +26,16 @@ export {
 } from "./sock.ts";
 export type { HttpResponse } from "./sock.ts";
 export { StdioClientTransport } from "./stdio.ts";
-export { ClientTransport, promptDef, resourceDef, toolDef } from "./types.ts";
+export {
+  ClientTransport,
+  notificationFromMessage,
+  promptDef,
+  resourceDef,
+  responseEnvelopeFromMessage,
+  responseFromMessage,
+  serverRequestFromMessage,
+  toolDef,
+} from "./types.ts";
 
 export type { HttpClientOpts } from "./http.ts";
 export type { FetchClientOpts } from "./fetch.ts";
@@ -40,6 +51,7 @@ export type {
   PromptInfo,
   ResourceDef,
   ResourceInfo,
+  ServerRequestHandler,
   StdInput,
   StdOutput,
   ToolDef,

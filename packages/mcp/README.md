@@ -27,7 +27,7 @@ export default {
 ## What ships
 
 - `Server` — `tool`/`resource`/`prompt` registration + `handleRequest(JsonRpcRequest): Promise<JsonRpcResponse | null>` covering the full method table (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `resources/templates/list`, `prompts/list`, `prompts/get`, `notifications/*`, `logging/setLevel`, `completion/complete`).
-- `StreamableHttpTransport` — POST request/response + SSE `GET ?stream=progress` for `notifications/progress`, on the `Request`/`Response` surface. `Mcp-Session-Id` is set-but-unused in v1.
+- `StreamableHttpTransport` — POST request/response + SSE `GET` for `notifications/progress`, on the `Request`/`Response` surface. Initialize-created `Mcp-Session-Id`s are stable, validated when supplied, and accept `DELETE` termination; `Origin` is validated against loopback by default for DNS-rebinding protection; stateless sessionless calls remain supported.
 - The auto-wrap ladder for tool returns (string → text block, `ContentBlock`/`ContentBlock[]`/`CallToolResult` passthrough, plain object → dual content, `null` → empty, throw → `isError`).
 - `encodeSseEvent`/`encodeSseComment`/`encodeSseRetry`, envelope helpers (`parseBody`, `parseRequest`, `resultResponse`, `errorResponse`, `errorFor`, `notification`), progress/log notification builders, `runStdValidate`/`validatorFor`.
 - `@chttp/mcp/client` — a typed client on the `./client` subpath: `Client` + `toolDef`/`resourceDef`/`promptDef` schema descriptors shared with server registration (`server.toolDef(def, handler)`), over `FetchClientTransport`, a `node:net`/`node:tls` HTTP/1.1+SSE transport for the ELF path, and `StdioClientTransport` (Node-only). See [docs/client.md](docs/client.md).

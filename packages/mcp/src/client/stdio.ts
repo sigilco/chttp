@@ -12,7 +12,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { JsonRpcRequest, JsonRpcResponse, RequestId } from "../types.ts";
 import { JsonRpcError, INTERNAL_ERROR } from "../errors.ts";
-import { ClientTransport } from "./types.ts";
+import {
+  ClientTransport,
+  notificationFromMessage,
+  responseEnvelopeFromMessage,
+  serverRequestFromMessage,
+} from "./types.ts";
 
 export interface StdioClientOpts {
   command: string;
@@ -30,6 +35,7 @@ export class StdioClientTransport extends ClientTransport {
   _buf: string;
 
   _dec: TextDecoder;
+  _stderrDec: TextDecoder;
   _stderrTail: string;
   // Pending table: request id -> index into _pendOk/_pendErr.
   _pend: { [k: string]: number };
@@ -43,6 +49,7 @@ export class StdioClientTransport extends ClientTransport {
     this._proc = null;
     this._buf = "";
     this._dec = new TextDecoder();
+    this._stderrDec = new TextDecoder();
     this._stderrTail = "";
     this._pend = {};
     this._pendOk = [];
@@ -57,13 +64,15 @@ export class StdioClientTransport extends ClientTransport {
     const out = proc.stdout;
     if (out !== null) {
       out.on("data", (chunk: Uint8Array) => {
-        this._feed(this._dec.decode(chunk));
+        this._feed(this._dec.decode(chunk, { stream: true }));
       });
     }
     const err = proc.stderr;
     if (err !== null) {
       err.on("data", (chunk: Uint8Array) => {
-        this._stderrTail = (this._stderrTail + this._dec.decode(chunk)).slice(-2048);
+        this._stderrTail = (
+          this._stderrTail + this._stderrDec.decode(chunk, { stream: true })
+        ).slice(-2048);
       });
     }
     proc.on("error", (e: Error) => {
@@ -101,13 +110,13 @@ export class StdioClientTransport extends ClientTransport {
       } catch {
         continue; // servers may print non-RPC noise
       }
-      const env = msg as JsonRpcResponse;
-      if (
-        env !== null &&
-        typeof env === "object" &&
-        (typeof env.id === "number" || typeof env.id === "string") &&
-        (env.result !== undefined || env.error !== undefined)
-      ) {
+      const serverReq = serverRequestFromMessage(msg);
+      if (serverReq !== null) {
+        void this._answerServerRequest(serverReq, 30000).catch(() => undefined);
+        continue;
+      }
+      const env = responseEnvelopeFromMessage(msg);
+      if (env !== null && env.id !== null) {
         const key = idKey(env.id);
         const idx2 = this._pend[key];
         if (idx2 !== undefined) {
@@ -117,7 +126,10 @@ export class StdioClientTransport extends ClientTransport {
           continue;
         }
       }
-      this.emitNote(msg as JsonRpcRequest);
+      const note = notificationFromMessage(msg);
+      if (note !== null) {
+        this.emitNote(note);
+      }
     }
   }
 
@@ -191,6 +203,16 @@ export class StdioClientTransport extends ClientTransport {
       }
       stdin.write(JSON.stringify(req) + "\n");
     });
+  }
+
+  respond(res: JsonRpcResponse, timeoutMs: number): Promise<void> {
+    void timeoutMs;
+    const stdin = this._ensureProc().stdin;
+    if (stdin === null) {
+      return Promise.reject(new JsonRpcError(INTERNAL_ERROR, "server stdin unavailable"));
+    }
+    stdin.write(JSON.stringify(res) + "\n");
+    return Promise.resolve();
   }
 
   close(): Promise<void> {

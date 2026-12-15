@@ -33,6 +33,30 @@ export function parseRequest(raw: unknown): JsonRpcRequest {
   return raw as JsonRpcRequest;
 }
 
+// Validates a response envelope without relying on a cast. Streamable HTTP
+// posts may carry responses to server-initiated requests; those have no
+// `method` and therefore are not valid input to parseRequest.
+export function parseResponseValue(raw: unknown): JsonRpcResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const o = raw as { [k: string]: unknown };
+  if (o["jsonrpc"] !== "2.0" || typeof o["method"] === "string") {
+    return null;
+  }
+  const id = o["id"];
+  if (id !== null && typeof id !== "number" && typeof id !== "string") {
+    return null;
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(o, "result") &&
+    !Object.prototype.hasOwnProperty.call(o, "error")
+  ) {
+    return null;
+  }
+  return raw as JsonRpcResponse;
+}
+
 // Parses a wire body. Syntax errors map to -32700 Parse error per JSON-RPC;
 // shape errors map to -32600 Invalid Request.
 export function parseBody(text: string): JsonRpcRequest {

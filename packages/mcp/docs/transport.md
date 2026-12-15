@@ -7,11 +7,17 @@ const transport = new StreamableHttpTransport(server);
 const route = StreamableHttpTransport.route(server, opts); // -> (req) => Promise<Response>
 ```
 
-- `POST` — JSON-RPC request body → `200` JSON-RPC response, `202` + empty body for notifications, `400` + `-32700`/`-32600` envelope for malformed input, `413` over `maxBodyBytes` (default 1 MB).
-- `GET ?stream=progress` — opens an SSE session carrying `notifications/progress` and `notifications/message`. `GET` without that query → `400`. `allowSseGet: false` → `405`.
-- Other methods → `405` with `Allow: POST, GET`.
-- `Mcp-Session-Id` is set on every response (v1 set-but-unused; see [streamable-http-coverage.md](streamable-http-coverage.md)).
-- `new Request()` is not constructible under scriptc — the transport only _consumes_ `url`/`method`/`headers`/`body`, so it lowers into an ELF that receives Requests from a host shim.
+- `POST` — JSON-RPC request body → `200` JSON-RPC response, `202` + empty body for notifications and response-only control posts, `400` + `-32700`/`-32600` envelope for malformed input, `413` over `maxBodyBytes` (default 1 MB).
+- `GET` — opens the standard standalone SSE stream carrying `notifications/progress` and `notifications/message`. `allowSseGet: false` → `405`. The legacy `?stream=progress` query remains accepted for compatibility.
+- `DELETE` — terminates an initialize-created `Mcp-Session-Id` (`202`), closes its open SSE streams, and returns `404` for an unknown id. Stateless requests without a session header remain supported.
+- Other methods → `405` with `Allow: POST, GET, DELETE`.
+- `Mcp-Session-Id` is created on `initialize`, stable while the session is live, and validated when supplied. Generated ids are enforced as non-empty visible ASCII. The server does not yet originate server-to-client requests, so response-only posts are accepted but ignored (see [streamable-http-coverage.md](streamable-http-coverage.md)).
+
+For DNS-rebinding protection, a present `Origin` header is validated before the method dispatch. The default allows only loopback HTTP(S) origins (`localhost`, `127.0.0.1`, `[::1]`, any port); non-browser clients without `Origin` pass. Non-local deployments pass `allowedOrigins: ["https://exact-origin.example"]` — exact matches only, and an empty array rejects every origin.
+
+A supplied `MCP-Protocol-Version` must be `2025-06-18`; unsupported values get `400`. As allowed for backwards compatibility, requests without the header are still accepted.
+
+- The transport only _consumes_ `url`/`method`/`headers`/`body`; it does not construct `Request` itself. Request construction is the host edge, keeping the transport small under scriptc.
 
 ## StdioTransport
 

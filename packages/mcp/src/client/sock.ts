@@ -220,6 +220,72 @@ function indexOfSeq(buf: Uint8Array, seq: Uint8Array, from: number): number {
   return -1;
 }
 
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+// Incremental chunked-transfer decoder. It emits complete chunk payloads
+// only; chunk extensions and trailers are ignored, matching dechunk()'s
+// MCP-oriented scope. Partial size lines/payloads stay buffered across feeds.
+export class ChunkedDecoder {
+  _buf: Uint8Array;
+  _remaining: number;
+  _done: boolean;
+
+  constructor() {
+    this._buf = new Uint8Array(0);
+    this._remaining = 0;
+    this._done = false;
+  }
+
+  feed(input: Uint8Array): Uint8Array[] {
+    if (this._done) {
+      return [];
+    }
+    this._buf = concatBytes(this._buf, input);
+    const out: Uint8Array[] = [];
+    const dec = new TextDecoder();
+    for (;;) {
+      if (this._remaining === 0) {
+        let eol = -1;
+        for (let i = 0; i + 1 < this._buf.length; i++) {
+          if (this._buf[i] === 13 && this._buf[i + 1] === 10) {
+            eol = i;
+            break;
+          }
+        }
+        if (eol < 0) {
+          break;
+        }
+        const sizeText = dec.decode(this._buf.slice(0, eol)).trim();
+        const semi = sizeText.indexOf(";");
+        const hex = semi >= 0 ? sizeText.slice(0, semi) : sizeText;
+        const size = parseInt(hex, 16);
+        this._buf = this._buf.slice(eol + 2);
+        if (!(size > 0)) {
+          this._done = true;
+          break;
+        }
+        this._remaining = size;
+      }
+      if (this._buf.length < this._remaining + 2) {
+        break;
+      }
+      out.push(this._buf.slice(0, this._remaining));
+      this._buf = this._buf.slice(this._remaining + 2);
+      this._remaining = 0;
+    }
+    return out;
+  }
+
+  done(): boolean {
+    return this._done;
+  }
+}
+
 const HEAD_END = new Uint8Array([13, 10, 13, 10]);
 
 // Strips chunked transfer-encoding framing. Each chunk is
@@ -289,11 +355,13 @@ export function parseHttpResponse(raw: Uint8Array): HttpResponse {
   return res;
 }
 
-// One POST request on a fresh socket; resolves the parsed response.
-export async function httpPost(
+// One HTTP request on a fresh socket; resolves the parsed response after
+// EOF. Streaming POSTs use the incremental exchange in http.ts instead.
+export async function httpRequest(
   t: HttpTarget,
+  method: string,
   path: string,
-  body: string,
+  body: string | null,
   headers: { [k: string]: string },
   timeoutMs: number,
   rejectUnauthorized: boolean,
@@ -302,20 +370,25 @@ export async function httpPost(
   const reader = new SockReader();
   reader.attach(sock);
   const enc = new TextEncoder();
-  const payload = enc.encode(body);
-  const headText =
-    "POST " +
+  const payload = body === null ? new Uint8Array(0) : enc.encode(body);
+  let head =
+    method +
+    " " +
     path +
     " HTTP/1.1\r\nHost: " +
     t.host +
     ":" +
     String(t.port) +
-    "\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: " +
-    String(payload.length) +
     "\r\nconnection: close\r\n";
-  let head = headText;
-  for (const k in headers) {
-    head += k + ": " + headers[k] + "\r\n";
+  if (body !== null) {
+    head +=
+      "content-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: " +
+      String(payload.length) +
+      "\r\n";
+  }
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    head += keys[i] + ": " + headers[keys[i]] + "\r\n";
   }
   head += "\r\n";
   const headBytes = enc.encode(head);
@@ -325,4 +398,16 @@ export async function httpPost(
   sock.write(out);
   const raw = await reader.readAll(timeoutMs);
   return parseHttpResponse(raw);
+}
+
+// One POST request on a fresh socket; resolves the parsed response.
+export function httpPost(
+  t: HttpTarget,
+  path: string,
+  body: string,
+  headers: { [k: string]: string },
+  timeoutMs: number,
+  rejectUnauthorized: boolean,
+): Promise<HttpResponse> {
+  return httpRequest(t, "POST", path, body, headers, timeoutMs, rejectUnauthorized);
 }

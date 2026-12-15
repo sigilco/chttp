@@ -3,7 +3,7 @@
 `@chttp/mcp` is a library, not a framework. Two surfaces:
 
 - **`Server`** — registration (`tool`, `resource`, `prompt`) + dispatch (`handleRequest`). Transport-agnostic: anything that can get a `JsonRpcRequest` record in and a `JsonRpcResponse | null` out works.
-- **`StreamableHttpTransport`** — the shipped transport. `route(server)` returns `(req: Request) => Promise<Response>` for POST JSON-RPC and SSE progress on `GET ?stream=progress`.
+- **`StreamableHttpTransport`** — the shipped transport. `route(server)` returns `(req: Request) => Promise<Response>` for POST JSON-RPC and SSE progress on `GET`.
 
 ## Minimal server
 
@@ -34,7 +34,7 @@ app.post("/mcp", async (c) => route(c.req.raw));
 // or mount the whole handler: app.fetch-compatible signature already
 ```
 
-The transport is not a router middleware — it owns the whole response. Mount it on the exact endpoint (`POST /mcp`, `GET /mcp?stream=progress`) or check `req.url` yourself.
+The transport is not a router middleware — it owns the whole response. Mount it on the exact endpoint (`POST /mcp`, `GET /mcp`) or check `req.url` yourself.
 
 ## Stdio
 
