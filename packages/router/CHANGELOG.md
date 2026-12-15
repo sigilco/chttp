@@ -1,5 +1,11 @@
 # @chttp/router
 
+## 0.6.0
+
+### Patch Changes
+
+- Match non-ASCII and percent-encoded static route segments consistently in runtime and lowered dispatch, and correct fetchShim host guidance for request bodies and repeated Set-Cookie headers.
+
 ## 0.5.0
 
 ### Minor Changes

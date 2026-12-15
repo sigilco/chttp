@@ -21,6 +21,11 @@
   intents:
     - calm-pipes-listen
     - tidy-pipes-dispose
+"@chttp/mcp@0.6.0":
+  dir: packages/mcp
+  intents:
+    - great-mcp-resume
+    - polite-turkeys-dress
 "@chttp/router@0.2.0":
   dir: packages/router
   intents:
@@ -57,6 +62,10 @@
   dir: packages/router
   intents:
     - brave-docs-send
+"@chttp/router@0.6.0":
+  dir: packages/router
+  intents:
+    - calm-routes-encode
 "@chttp/static@0.2.0":
   dir: packages/static
   intents:
@@ -94,6 +103,10 @@
   dir: packages/unplugin
   intents:
     - quick-raw-static
+"@chttp/unplugin@0.6.0":
+  dir: packages/unplugin
+  intents:
+    - calm-routes-encode
 "@chttp/val@0.2.0":
   dir: packages/val
   intents:
