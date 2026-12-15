@@ -87,6 +87,8 @@ export class Client implements AsyncDisposable {
   _notifHandlers: NotificationHandler[];
   _progressHandlers: NotificationHandler[];
   _serverRequestWanted: boolean;
+  _recoveringSession: boolean;
+  _sessionRecoveryFailed: boolean;
 
   constructor(opts: ClientOpts) {
     this._name = String(opts.name);
@@ -100,8 +102,13 @@ export class Client implements AsyncDisposable {
     this._notifHandlers = [];
     this._progressHandlers = [];
     this._serverRequestWanted = false;
+    this._recoveringSession = false;
+    this._sessionRecoveryFailed = false;
     this._transport.setOnNotification((n: JsonRpcRequest): void => {
       this._routeNotification(n);
+    });
+    this._transport.setOnSessionExpired((): void => {
+      void this._recoverSession().catch(() => undefined);
     });
   }
 
@@ -174,6 +181,46 @@ export class Client implements AsyncDisposable {
     return id;
   }
 
+  async _waitForSessionRecovery(): Promise<void> {
+    while (this._recoveringSession) {
+      await new Promise<void>((resolve) => {
+        setTimeout(() => {
+          resolve();
+        }, 5);
+      });
+    }
+  }
+
+  // Reinitialize one expired logical session. Event-stream reconnects and
+  // regular POSTs can discover the same 404 concurrently, so recovery is
+  // serialized behind one boolean; callers that arrived while recovery was
+  // running reuse its result, or run their own attempt if it failed.
+  async _recoverSession(): Promise<void> {
+    for (;;) {
+      if (!this._recoveringSession) {
+        break;
+      }
+      await this._waitForSessionRecovery();
+      if (!this._sessionRecoveryFailed) {
+        return;
+      }
+    }
+    if (!this._connected) {
+      return;
+    }
+    this._recoveringSession = true;
+    this._sessionRecoveryFailed = false;
+    try {
+      this._transport.clearSession();
+      await this._handshake();
+    } catch (e) {
+      this._sessionRecoveryFailed = true;
+      throw e;
+    } finally {
+      this._recoveringSession = false;
+    }
+  }
+
   // One request/response. Error envelopes surface as JsonRpcError — a
   // passthrough, not a translation. HTTP 404 means the logical session is
   // gone: Streamable HTTP requires starting a new initialize session before
@@ -184,8 +231,7 @@ export class Client implements AsyncDisposable {
       return await this._sendRequest(method, params);
     } catch (e) {
       if (method !== "initialize" && this._connected && httpStatus(e) === 404) {
-        this._transport.clearSession();
-        await this._handshake();
+        await this._recoverSession();
         return this._sendRequest(method, params);
       }
       throw e;

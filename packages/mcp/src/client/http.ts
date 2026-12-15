@@ -761,6 +761,9 @@ export class HttpClientTransport extends ClientTransport {
         headDone = true;
         this._captureSession(head.headers);
         if (head.status < 200 || head.status >= 300) {
+          if (head.status === 404) {
+            this._emitSessionExpired();
+          }
           if (head.status === 400 && this._lastEventId !== null) {
             // A stale or evicted cursor cannot become valid by retrying it.
             this._lastEventId = null;

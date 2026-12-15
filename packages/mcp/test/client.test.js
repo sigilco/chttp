@@ -553,11 +553,20 @@ async function waitUntil(check, timeoutMs) {
 
 async function withStreamingMcpServer(transport, fn) {
   const gets = [];
+  const posts = [];
   const srv = createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     if (req.method === "GET") {
       gets.push({ lastEventId: req.headers["last-event-id"] ?? null });
+    }
+    if (req.method === "POST") {
+      try {
+        const msg = JSON.parse(Buffer.concat(chunks).toString());
+        posts.push({ rpc: msg.method, id: msg.id });
+      } catch {
+        posts.push({ rpc: null, id: null });
+      }
     }
     const web = new Request("http://x" + req.url, {
       method: req.method,
@@ -591,7 +600,7 @@ async function withStreamingMcpServer(transport, fn) {
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${srv.address().port}/mcp`;
   try {
-    await fn(url, gets);
+    await fn(url, gets, posts);
   } finally {
     srv.close();
   }
@@ -636,6 +645,31 @@ for (const [label, make] of [
       assert.deepEqual(await server.request(sid, "roots/list", {}, { timeoutMs: 1000 }), {
         roots: [],
       });
+      await c.close();
+    });
+  });
+
+  test(`an expired standalone SSE session starts a new initialize session over ${label}`, async () => {
+    const server = new Server({ name: "srv", version: "1" });
+    const transport = new StreamableHttpTransport(server, {
+      eventStore: new MemoryEventStore(),
+      retryIntervalMs: 20,
+    });
+    await withStreamingMcpServer(transport, async (url, gets, posts) => {
+      const tr = make(url);
+      const c = new Client({ name: "expire-c", version: "0", transport: tr });
+      c.onServerRequest(async (n) => ({ jsonrpc: "2.0", id: n.id, result: {} }));
+      await c.connect();
+      const firstSid = tr.sessionId();
+      assert.equal(typeof firstSid, "string");
+
+      transport._dropHttpSession(firstSid);
+      await waitUntil(() => {
+        const initializes = posts.filter((p) => p.rpc === "initialize");
+        return initializes.length === 2 && tr.sessionId() !== firstSid;
+      }, 1000);
+      await waitUntil(() => gets.length >= 3, 1000);
+      assert.equal(tr.sessionId() !== null, true);
       await c.close();
     });
   });

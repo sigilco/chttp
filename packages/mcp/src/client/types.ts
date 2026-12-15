@@ -234,6 +234,7 @@ function thrownErrorResponse(id: unknown, err: unknown): JsonRpcResponse {
 export class ClientTransport {
   _note: NotificationHandler | null = null;
   _serverRequest: ServerRequestHandler | null = null;
+  _sessionExpired: (() => void) | null = null;
 
   // Sends one request and resolves its matching response envelope.
   // Transports deliver notifications through the handler installed by
@@ -263,6 +264,19 @@ export class ClientTransport {
   // Drops HTTP session/protocol state after the server reports 404. Stdio
   // and in-memory transports have no such state.
   clearSession(): void {}
+
+  // Installed by Client. HTTP transports report a session-scoped 404 here;
+  // the client owns reinitialization because only it knows the initialize
+  // capabilities and clientInfo payload.
+  setOnSessionExpired(h: () => void): void {
+    this._sessionExpired = h;
+  }
+
+  _emitSessionExpired(): void {
+    if (this._sessionExpired !== null) {
+      this._sessionExpired();
+    }
+  }
 
   // Installed by users (normally through Client.onServerRequest) for
   // server-initiated requests. Without a handler the transport answers ping

@@ -314,6 +314,9 @@ export class FetchClientTransport extends ClientTransport {
     }
     if (!res.ok || res.body === null) {
       this._abortFn = null;
+      if (res.status === 404) {
+        this._emitSessionExpired();
+      }
       if (res.status === 400 && this._lastEventId !== null) {
         // A stale or evicted cursor cannot become valid by retrying it. Drop
         // it so the resume scheduler's next attempt reopens a fresh stream.

@@ -88,10 +88,11 @@ proprietary channel:
 requests as an opaque token. After a successful initialize handshake the
 HTTP transports also echo the negotiated `mcp-protocol-version`. A `404`
 for that session clears the stale state, starts a new initialize session,
-and retries the rejected request once, as Streamable HTTP requires. Reverse
-requests arriving either on a POST's SSE response stream or on the
-standalone GET events stream are answered through the transport's reverse
-channel (another POST for HTTP, stdin for stdio). Registering
+and retries the rejected request once, as Streamable HTTP requires. The same
+reinitialization runs when the reconnecting standalone events stream discovers
+the expiry. Reverse requests arriving either on a POST's SSE response stream or
+on the standalone GET events stream are answered through the transport's
+reverse channel (another POST for HTTP, stdin for stdio). Registering
 `onServerRequest` opens the standalone stream when the server supports it;
 a `405` there is tolerated because a server may send reverse traffic on
 POST response streams instead.
