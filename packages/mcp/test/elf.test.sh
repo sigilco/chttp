@@ -34,6 +34,20 @@ printf '%s\n' "$res" | grep -q 'hi' \
 printf '%s\n' "$res" | grep -q '^data: {"jsonrpc":"2.0","method":"notifications/progress"' \
   || fail "SSE frame: $res"
 
+# Dual-era (spec 2026-07-28): discover, modern envelope fields, version error.
+res=$("$OUT" '{"jsonrpc":"2.0","id":3,"method":"server/discover"}')
+printf '%s\n' "$res" | grep -q '"supportedVersions":\["2026-07-28","2025-06-18"\]' \
+  || fail "server/discover: $res"
+printf '%s\n' "$res" | grep -q '"io.modelcontextprotocol/serverInfo":{"name":"elf-smoke"' \
+  || fail "discover serverInfo meta: $res"
+
+res=$("$OUT" '{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}')
+printf '%s\n' "$res" | grep -q '"resultType":"complete"' || fail "modern resultType: $res"
+printf '%s\n' "$res" | grep -q '"cacheScope":"private"' || fail "modern cacheScope: $res"
+
+res=$("$OUT" '{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}')
+printf '%s\n' "$res" | grep -q '"code":-32022' || fail "unsupported version: $res"
+
 res=$("$OUT" '{"jsonrpc":"2.0","method":"notifications/initialized"}')
 first=$(printf '%s\n' "$res" | head -1)
 [ "$first" = "NOTIFY" ] || fail "notification should print NOTIFY: $res"

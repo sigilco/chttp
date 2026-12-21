@@ -197,6 +197,18 @@ test("unsupported MCP-Protocol-Version is rejected; the implemented version is a
   assert.equal(badGet.status, 400);
 });
 
+test("the modern version header is accepted; a rejected version names the supported ones", async () => {
+  const route = StreamableHttpTransport.route(makeServer());
+  const post = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover" });
+  const ok = await route(REQ("POST", post, "", { "mcp-protocol-version": "2026-07-28" }));
+  assert.equal(ok.status, 200);
+  const bad = await route(REQ("POST", post, "", { "mcp-protocol-version": "1999-01-01" }));
+  const body = await bad.json();
+  assert.equal(bad.status, 400);
+  assert.equal(body.error.code, -32022);
+  assert.deepEqual(body.error.data.supported, ["2026-07-28", "2025-06-18"]);
+});
+
 test("GET with allowSseGet: false -> 405", async () => {
   const route = StreamableHttpTransport.route(makeServer(), { allowSseGet: false });
   const res = await route(REQ("GET", null, "?stream=progress"));
