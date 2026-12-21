@@ -26,6 +26,10 @@
   intents:
     - great-mcp-resume
     - polite-turkeys-dress
+"@chttp/mcp@0.7.0":
+  dir: packages/mcp
+  intents:
+    - great-seas-arrive
 "@chttp/router@0.2.0":
   dir: packages/router
   intents:

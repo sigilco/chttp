@@ -3,6 +3,13 @@
 ## Unreleased
 
 <!-- release:start -->
+## 0.7.0
+
+### Features
+
+- **@chttp/mcp:** Serve MCP spec 2026-07-28 next to 2025-06-18. Each revision is an adapter in `src/spec/`, and the new `spec` option (`"auto"`, a tag or a list) picks which are served. Modern requests get `server/discover`, `resultType`, cache hints and error -32022 for unsupported versions.
+<!-- release:end -->
+
 ## 0.6.0
 
 ### Features
@@ -20,7 +27,6 @@
 - The server implementation does not produce SSE streams on individual POST responses; request-related server traffic uses the standalone GET stream. POST-stream resumability is therefore outside the event store.
 - Distributed deployments need sticky routing and a durable custom `EventStore`; the included `MemoryEventStore` is process-local.
 - JSON-RPC batching remains rejected, and `Accept` negotiation is not fully enforced. See `packages/mcp/docs/streamable-http-coverage.md` for the exact coverage matrix.
-<!-- release:end -->
 
 ## 0.5.0
 

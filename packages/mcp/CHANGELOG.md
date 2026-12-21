@@ -1,5 +1,16 @@
 # @chttp/mcp
 
+## 0.7.0
+
+### Minor Changes
+
+- Serve MCP spec 2026-07-28 next to 2025-06-18: server/discover, per-request protocol version with error -32022, resultType and cache hints on modern results.
+
+### Patch Changes
+
+- Updated dependencies:
+  - @chttp/router@0.7.0
+
 ## 0.6.0
 
 ### Minor Changes

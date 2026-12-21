@@ -1,6 +1,6 @@
 {
   "name": "@chttp/router",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Minimal async-first HTTP router authored inside the scriptc compilable subset",
   "keywords": [
     "aot",
