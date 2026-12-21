@@ -160,6 +160,10 @@ export interface ServerOpts {
   // Server-level emission seam; a per-tool `emit` overrides it.
   emitJsonSchema?: JsonSchemaEmitter;
   capabilities?: ServerCapabilities;
+  // Modern (2026-07-28) CacheableResult hints on list/read results. Defaults:
+  // 0 ms freshness, "private" scope (safe for authenticated, per-caller data).
+  cacheTtlMs?: number;
+  cacheScope?: "public" | "private";
 }
 
 export type LogLevel =

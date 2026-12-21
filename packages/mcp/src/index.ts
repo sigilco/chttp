@@ -11,6 +11,8 @@
 
 export {
   PROTOCOL_VERSION,
+  MODERN_PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
   Server,
   SinkEntry,
   ReverseSinkEntry,

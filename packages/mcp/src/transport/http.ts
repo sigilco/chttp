@@ -16,8 +16,19 @@
 // Last-Event-ID replay, or distributed session store.
 
 import { randomUUID } from "node:crypto";
-import { errorFor, isNotification, parseBody, parseResponseValue } from "../jsonrpc.ts";
-import { PROTOCOL_VERSION, Server, type ReverseSinkEntry, type SinkEntry } from "../server.ts";
+import {
+  errorFor,
+  errorResponse,
+  isNotification,
+  parseBody,
+  parseResponseValue,
+} from "../jsonrpc.ts";
+import {
+  SUPPORTED_PROTOCOL_VERSIONS,
+  Server,
+  type ReverseSinkEntry,
+  type SinkEntry,
+} from "../server.ts";
 import type {
   EventReplaySend,
   JsonRpcRequest,
@@ -31,6 +42,15 @@ const JSON_CT = "application/json";
 const SSE_CT = "text/event-stream; charset=utf-8";
 const SESSION_HEADER = "mcp-session-id";
 const PROTOCOL_HEADER = "mcp-protocol-version";
+
+function headerVersionSupported(v: string): boolean {
+  for (let i = 0; i < SUPPORTED_PROTOCOL_VERSIONS.length; i++) {
+    if (SUPPORTED_PROTOCOL_VERSIONS[i] === v) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // One open SSE connection. `push`/`end` are installed by the stream's
 // start()/cancel() callbacks — function fields because the controller type
@@ -509,8 +529,13 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
       });
     }
     const protocolVersion = req.headers.get(PROTOCOL_HEADER);
-    if (protocolVersion !== null && protocolVersion !== PROTOCOL_VERSION) {
-      return new Response(JSON.stringify({ error: "Unsupported MCP protocol version" }), {
+    if (protocolVersion !== null && !headerVersionSupported(protocolVersion)) {
+      // Modern clients recognise the JSON-RPC error and retry with a version
+      // from `supported`; legacy clients just see a 400.
+      const body = errorResponse(null, -32022, "Unsupported protocol version: " + protocolVersion, {
+        supported: SUPPORTED_PROTOCOL_VERSIONS.slice(),
+      });
+      return new Response(JSON.stringify(body), {
         status: 400,
         headers: { "content-type": JSON_CT },
       });
