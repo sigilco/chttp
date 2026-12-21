@@ -1,6 +1,6 @@
 # @chttp/mcp
 
-Model Context Protocol server (JSON-RPC 2.0, spec revision 2025-06-18) authored in the scriptc-compilable subset — the same source builds to a JS package with `tsc` and lowers into a native ELF with `scriptc build`. Zero runtime dependencies.
+Model Context Protocol server (JSON-RPC 2.0, spec revisions 2026-07-28 and 2025-06-18, dual-era) authored in the scriptc-compilable subset — the same source builds to a JS package with `tsc` and lowers into a native ELF with `scriptc build`. Zero runtime dependencies.
 
 ```ts
 import { Server, StreamableHttpTransport, tool } from "@chttp/mcp";
@@ -34,4 +34,16 @@ Per-package pages live under [`packages/mcp/docs/`](https://github.com/sigilco/c
 
 ## Status
 
-v0.1.0. Covers spec revision 2025-06-18 for tools/resources/prompts + streamable-HTTP POST/SSE. Sessions, resumability, batching, roots/sampling/elicitation, and a packaged stdio transport are out of scope by design — see `docs/streamable-http-coverage.md`.
+v0.1.0. Covers spec revisions 2025-06-18 and 2026-07-28 for tools/resources/prompts + streamable-HTTP POST/SSE. Sessions, resumability, batching, roots/sampling/elicitation, and a packaged stdio transport are out of scope by design — see `docs/streamable-http-coverage.md`.
+
+
+## Spec 2026-07-28 (dual-era)
+
+The server speaks both eras on one endpoint. A request carrying `_meta["io.modelcontextprotocol/protocolVersion"]` is served statelessly per the modern revision; an `initialize` request selects the legacy 2025-06-18 behavior.
+
+- `server/discover` returns `supportedVersions`, `capabilities`, `instructions`, `ttlMs`, `cacheScope` and `_meta["io.modelcontextprotocol/serverInfo"]`. It works with or without per-request meta, so it doubles as the stdio backward-compatibility probe.
+- Modern results carry `resultType: "complete"` and the server info in `_meta`. List and read results also carry `ttlMs` and `cacheScope`, set with the `cacheTtlMs` (default 0) and `cacheScope` (default `"private"`) server options.
+- An unsupported per-request version, or `MCP-Protocol-Version` header over HTTP, returns error `-32022` with `data.supported`.
+- In modern mode `initialize`, `ping` and `logging/setLevel` return method-not-found (removed by the spec).
+
+Not implemented yet: `subscriptions/listen`, multi round-trip requests (`input_required`), the tasks extension, and the `Mcp-Method`/`Mcp-Name` header checks.

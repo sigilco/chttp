@@ -1,6 +1,6 @@
 # mcp AGENTS.md
 
-`@chttp/mcp` — Model Context Protocol server (JSON-RPC 2.0, spec revision 2025-06-18) in the scriptc compilable subset. Same subset rules as the root AGENTS.md, plus the constraints discovered while authoring this package:
+`@chttp/mcp` — Model Context Protocol server (JSON-RPC 2.0, spec revisions 2026-07-28 and 2025-06-18, dual-era) in the scriptc compilable subset. Same subset rules as the root AGENTS.md, plus the constraints discovered while authoring this package:
 
 - **Standard Schema is a local twin, not an import.** `import type { StandardSchemaV1 } from "@standard-schema/spec"` is refused by scriptc (SC2013, "looks minified"). `src/types.ts` declares a structural twin; validation runs through the same `schema["~standard"].validate` seam. The package stays a dev-dep so test files can type-check fixtures against the real spec.
 - **Handler slots erase to `=> unknown`.** A declared `Promise<T>` on the registered handler records `(u, u) => Promise<erased T>` on the function value, and `Promise<string>` has no lowering into `Promise<unknown>` at the erased call site — the dispatch fails at runtime inside the ELF. `ToolHandler`/`ResourceHandler`/`PromptHandler` therefore return `unknown`; `input` stays typed via `InferOutput`, and the auto-wrap ladder validates the returned value. Dispatch `await`s the slot's unknown result after a `Promise<unknown>` cast.
