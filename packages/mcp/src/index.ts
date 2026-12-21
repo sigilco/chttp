@@ -9,6 +9,7 @@
 // for args, an injected JsonSchemaEmitter for protocol-required draft
 // 2020-12 output — means the package ships zero validator dependencies.
 
+export type { SpecOption, SpecTag } from "./spec/adapter.ts";
 export {
   PROTOCOL_VERSION,
   MODERN_PROTOCOL_VERSION,

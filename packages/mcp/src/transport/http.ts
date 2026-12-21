@@ -24,7 +24,6 @@ import {
   parseResponseValue,
 } from "../jsonrpc.ts";
 import {
-  SUPPORTED_PROTOCOL_VERSIONS,
   Server,
   type ReverseSinkEntry,
   type SinkEntry,
@@ -42,15 +41,6 @@ const JSON_CT = "application/json";
 const SSE_CT = "text/event-stream; charset=utf-8";
 const SESSION_HEADER = "mcp-session-id";
 const PROTOCOL_HEADER = "mcp-protocol-version";
-
-function headerVersionSupported(v: string): boolean {
-  for (let i = 0; i < SUPPORTED_PROTOCOL_VERSIONS.length; i++) {
-    if (SUPPORTED_PROTOCOL_VERSIONS[i] === v) {
-      return true;
-    }
-  }
-  return false;
-}
 
 // One open SSE connection. `push`/`end` are installed by the stream's
 // start()/cancel() callbacks — function fields because the controller type
@@ -529,11 +519,11 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
       });
     }
     const protocolVersion = req.headers.get(PROTOCOL_HEADER);
-    if (protocolVersion !== null && !headerVersionSupported(protocolVersion)) {
+    if (protocolVersion !== null && !this._server._specs.has(protocolVersion)) {
       // Modern clients recognise the JSON-RPC error and retry with a version
       // from `supported`; legacy clients just see a 400.
       const body = errorResponse(null, -32022, "Unsupported protocol version: " + protocolVersion, {
-        supported: SUPPORTED_PROTOCOL_VERSIONS.slice(),
+        supported: this._server._specs.versions(),
       });
       return new Response(JSON.stringify(body), {
         status: 400,

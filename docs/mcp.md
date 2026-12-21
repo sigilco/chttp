@@ -37,13 +37,20 @@ Per-package pages live under [`packages/mcp/docs/`](https://github.com/sigilco/c
 v0.1.0. Covers spec revisions 2025-06-18 and 2026-07-28 for tools/resources/prompts + streamable-HTTP POST/SSE. Sessions, resumability, batching, roots/sampling/elicitation, and a packaged stdio transport are out of scope by design — see `docs/streamable-http-coverage.md`.
 
 
-## Spec 2026-07-28 (dual-era)
+## Spec revisions
 
-The server speaks both eras on one endpoint. A request carrying `_meta["io.modelcontextprotocol/protocolVersion"]` is served statelessly per the modern revision; an `initialize` request selects the legacy 2025-06-18 behavior.
+Everything that differs between protocol revisions lives in `packages/mcp/src/spec/`, one adapter per revision. The Server core stays revision-neutral; an adapter answers revision-owned methods before routing and reshapes results after it.
 
-- `server/discover` returns `supportedVersions`, `capabilities`, `instructions`, `ttlMs`, `cacheScope` and `_meta["io.modelcontextprotocol/serverInfo"]`. It works with or without per-request meta, so it doubles as the stdio backward-compatibility probe.
-- Modern results carry `resultType: "complete"` and the server info in `_meta`. List and read results also carry `ttlMs` and `cacheScope`, set with the `cacheTtlMs` (default 0) and `cacheScope` (default `"private"`) server options.
-- An unsupported per-request version, or `MCP-Protocol-Version` header over HTTP, returns error `-32022` with `data.supported`.
-- In modern mode `initialize`, `ping` and `logging/setLevel` return method-not-found (removed by the spec).
+- `legacy.ts` is 2025-06-18 and is the baseline the core implements (no overrides).
+- `modern.ts` is 2026-07-28. Every delta is in that one file.
+- Pick revisions with the `spec` option: `"auto"` (default, both), one tag such as `"2025-06-18"`, or a list. A request for a revision that is not served gets error `-32022` with `data.supported`.
 
-Not implemented yet: `subscriptions/listen`, multi round-trip requests (`input_required`), the tasks extension, and the `Mcp-Method`/`Mcp-Name` header checks.
+Modern (2026-07-28) behavior:
+
+- Requests are stateless. The version travels in `params._meta["io.modelcontextprotocol/protocolVersion"]`, and a request without it is treated as legacy.
+- `server/discover` returns `supportedVersions`, `capabilities`, `instructions`, `ttlMs`, `cacheScope` and the server info. It also answers without per-request meta.
+- Results carry `resultType: "complete"` and the server info in `_meta`. List and read results also carry `ttlMs` and `cacheScope`, set with the `cacheTtlMs` (default 0) and `cacheScope` (default `"private"`) options.
+- `initialize`, `ping` and `logging/setLevel` return method-not-found.
+- Over HTTP an unsupported `MCP-Protocol-Version` header returns 400 with the `-32022` body.
+
+Not implemented: `subscriptions/listen`, multi round-trip requests, the tasks extension, and the `Mcp-Method`/`Mcp-Name` header checks. A new revision is one new adapter file plus an entry in `SpecTag`.

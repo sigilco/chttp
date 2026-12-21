@@ -102,3 +102,34 @@ test("cacheTtlMs and cacheScope options flow into list results", async () => {
   assert.equal(res.result.ttlMs, 5000);
   assert.equal(res.result.cacheScope, "public");
 });
+
+const pinned = (spec) => {
+  const s = new Server({ name: "ex", version: "1", emitJsonSchema: emit, spec });
+  tool(s, "echo", echoSchema(), async () => "hi");
+  return s;
+};
+
+test("spec: '2025-06-18' serves legacy only and rejects modern requests", async () => {
+  const s = pinned("2025-06-18");
+  const ok = await s.handleRequest(rpc("initialize", {}, 1));
+  assert.equal(ok.result.protocolVersion, "2025-06-18");
+  const res = await s.handleRequest(modern("tools/list"));
+  assert.equal(res.error.code, -32022);
+  assert.deepEqual(res.error.data.supported, ["2025-06-18"]);
+});
+
+test("spec: '2026-07-28' serves modern only and rejects untagged requests", async () => {
+  const s = pinned("2026-07-28");
+  const ok = await s.handleRequest(modern("tools/list"));
+  assert.equal(ok.result.resultType, "complete");
+  const disc = await s.handleRequest(rpc("server/discover", {}, 2));
+  assert.deepEqual(disc.result.supportedVersions, ["2026-07-28"]);
+  const legacy = await s.handleRequest(rpc("initialize", {}, 1));
+  assert.equal(legacy.error.code, -32022);
+});
+
+test("spec accepts a list and rejects an empty one", () => {
+  const s = pinned(["2025-06-18", "2026-07-28"]);
+  assert.ok(s);
+  assert.throws(() => pinned([]), /no supported revision/);
+});
