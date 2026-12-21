@@ -8,6 +8,8 @@
 // is assignable to this twin and vice versa; the emitted .d.ts accepts all
 // of them. The spec text: https://standardschema.dev
 
+import type { SpecOption } from "./spec/adapter.ts";
+
 export interface StandardSchemaV1<Input = unknown, Output = Input> {
   readonly "~standard": StandardSchemaV1.Props<Input, Output>;
 }
@@ -160,6 +162,13 @@ export interface ServerOpts {
   // Server-level emission seam; a per-tool `emit` overrides it.
   emitJsonSchema?: JsonSchemaEmitter;
   capabilities?: ServerCapabilities;
+  // Protocol revisions to serve: "auto" (all, default), one tag, or a list.
+  // Revision-specific behaviour lives in src/spec, one adapter per revision.
+  spec?: SpecOption;
+  // Modern (2026-07-28) CacheableResult hints on list/read results. Defaults:
+  // 0 ms freshness, "private" scope (safe for authenticated, per-caller data).
+  cacheTtlMs?: number;
+  cacheScope?: "public" | "private";
 }
 
 export type LogLevel =

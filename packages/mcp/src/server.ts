@@ -24,6 +24,7 @@ import {
   type StdOutcome,
   type ValidateFn,
 } from "./validate.ts";
+import { SpecSet, MODERN_VERSION, requestVersion } from "./spec/index.ts";
 import { wrapToolError, wrapToolReturn } from "./dispatch.ts";
 import type {
   JsonRpcRequest,
@@ -51,6 +52,14 @@ import type {
 // The MCP spec revision this package implements (2025-06-18). Pinned; a spec
 // revision bump is a v2 of this package.
 export const PROTOCOL_VERSION = "2025-06-18";
+
+// Spec error code allocation: -32020..-32099 is reserved for MCP.
+const UNSUPPORTED_PROTOCOL_VERSION = -32022;
+
+// Revisions live in ./spec (one adapter per revision). Exported for callers
+// that want the full set or the newest tag.
+export const MODERN_PROTOCOL_VERSION = MODERN_VERSION;
+export const SUPPORTED_PROTOCOL_VERSIONS: string[] = [MODERN_VERSION, PROTOCOL_VERSION];
 
 // Handler slots erase to `=> unknown` on purpose: scriptc has no lowering for
 // Promise<T> -> Promise<unknown> conversions at an erased call site, but any
@@ -155,6 +164,7 @@ export class Server {
   _capsJson: string;
   _logLevel: string;
   _initialized: boolean;
+  _specs: SpecSet;
 
   _toolNames: string[];
   _toolDescs: (string | null)[];
@@ -194,6 +204,11 @@ export class Server {
     );
     this._logLevel = "debug";
     this._initialized = false;
+    this._specs = new SpecSet(
+      opts.spec === undefined ? "auto" : opts.spec,
+      opts.cacheTtlMs === undefined || opts.cacheTtlMs === null ? 0 : Number(opts.cacheTtlMs),
+      opts.cacheScope === "public" ? "public" : "private",
+    );
 
     this._toolNames = [];
     this._toolDescs = [];
@@ -506,52 +521,88 @@ export class Server {
     const id = requestId(checked) as RequestId;
     const method = checked.method;
     try {
-      if (method === "initialize") {
-        return resultResponse(id, this._initializeResult());
+      const spec = this._specs.pick(checked, method);
+      if (spec === null) {
+        const tag = requestVersion(checked);
+        return errorResponse(
+          id,
+          UNSUPPORTED_PROTOCOL_VERSION,
+          "Unsupported protocol version: " + (tag === null ? "(none)" : tag),
+          { supported: this._specs.versions() },
+        );
       }
-      if (method === "ping") {
-        return resultResponse(id, {});
+      const early = spec.intercept(this, id, method);
+      if (early !== null) {
+        return early;
       }
-      if (method === "tools/list") {
-        return resultResponse(id, this._toolsList());
-      }
-      if (method === "tools/call") {
-        return await this._toolsCall(id, checked);
-      }
-      if (method === "resources/list") {
-        return resultResponse(id, this._resourcesList());
-      }
-      if (method === "resources/read") {
-        return await this._resourcesRead(id, checked);
-      }
-      if (method === "resources/templates/list") {
-        return resultResponse(id, { resourceTemplates: [] });
-      }
-      if (method === "prompts/list") {
-        return resultResponse(id, this._promptsList());
-      }
-      if (method === "prompts/get") {
-        return await this._promptsGet(id, checked);
-      }
-      if (method === "logging/setLevel") {
-        return this._setLevel(id, checked);
-      }
-      if (method === "completion/complete") {
-        // v1 has no completion providers; honest empty result.
-        return resultResponse(id, { completion: { values: [], total: 0, hasMore: false } });
-      }
-      if (method.indexOf("notifications/") === 0) {
-        // One-way methods carrying an id are client noise; never answered.
-        return null;
-      }
-      return errorResponse(id, -32601, "Method not found: " + method);
+      const res = await this._route(id, method, checked);
+      return spec.decorate(this, id, method, res);
     } catch (e) {
       return errorFor(id, e);
     }
   }
 
+  async _route(
+    id: RequestId,
+    method: string,
+    checked: JsonRpcRequest,
+  ): Promise<JsonRpcResponse | null> {
+    if (method === "initialize") {
+      return resultResponse(id, this._initializeResult());
+    }
+    if (method === "ping") {
+      return resultResponse(id, {});
+    }
+    if (method === "tools/list") {
+      return resultResponse(id, this._toolsList());
+    }
+    if (method === "tools/call") {
+      return await this._toolsCall(id, checked);
+    }
+    if (method === "resources/list") {
+      return resultResponse(id, this._resourcesList());
+    }
+    if (method === "resources/read") {
+      return await this._resourcesRead(id, checked);
+    }
+    if (method === "resources/templates/list") {
+      return resultResponse(id, { resourceTemplates: [] });
+    }
+    if (method === "prompts/list") {
+      return resultResponse(id, this._promptsList());
+    }
+    if (method === "prompts/get") {
+      return await this._promptsGet(id, checked);
+    }
+    if (method === "logging/setLevel") {
+      return this._setLevel(id, checked);
+    }
+    if (method === "completion/complete") {
+      // v1 has no completion providers; honest empty result.
+      return resultResponse(id, { completion: { values: [], total: 0, hasMore: false } });
+    }
+    if (method.indexOf("notifications/") === 0) {
+      // One-way methods carrying an id are client noise; never answered.
+      return null;
+    }
+    return errorResponse(id, -32601, "Method not found: " + method);
+  }
+
   _initializeResult(): { [k: string]: unknown } {
     this._initialized = true;
+    // Open record: expanding writes on a non-empty literal are dropped when
+    // scriptc lowers the packed dist JS (see jsonrpc.ts resultResponse).
+    const r: { [k: string]: unknown } = {};
+    r["protocolVersion"] = PROTOCOL_VERSION;
+    r["capabilities"] = this._capabilities();
+    r["serverInfo"] = { name: this._name, version: this._version };
+    if (this._instructions !== null) {
+      r["instructions"] = this._instructions;
+    }
+    return r;
+  }
+
+  _capabilities(): { [k: string]: unknown } {
     const caps: { [k: string]: unknown } = {};
     const opt = JSON.parse(this._capsJson) as { [k: string]: unknown };
     if (this._toolNames.length > 0 || opt["tools"] !== undefined) {
@@ -566,16 +617,7 @@ export class Server {
     if (opt["logging"] !== undefined) {
       caps["logging"] = opt["logging"];
     }
-    // Open record: expanding writes on a non-empty literal are dropped when
-    // scriptc lowers the packed dist JS (see jsonrpc.ts resultResponse).
-    const r: { [k: string]: unknown } = {};
-    r["protocolVersion"] = PROTOCOL_VERSION;
-    r["capabilities"] = caps;
-    r["serverInfo"] = { name: this._name, version: this._version };
-    if (this._instructions !== null) {
-      r["instructions"] = this._instructions;
-    }
-    return r;
+    return caps;
   }
 
   _toolsList(): { [k: string]: unknown } {

@@ -16,8 +16,18 @@
 // Last-Event-ID replay, or distributed session store.
 
 import { randomUUID } from "node:crypto";
-import { errorFor, isNotification, parseBody, parseResponseValue } from "../jsonrpc.ts";
-import { PROTOCOL_VERSION, Server, type ReverseSinkEntry, type SinkEntry } from "../server.ts";
+import {
+  errorFor,
+  errorResponse,
+  isNotification,
+  parseBody,
+  parseResponseValue,
+} from "../jsonrpc.ts";
+import {
+  Server,
+  type ReverseSinkEntry,
+  type SinkEntry,
+} from "../server.ts";
 import type {
   EventReplaySend,
   JsonRpcRequest,
@@ -509,8 +519,13 @@ export class StreamableHttpTransport implements Transport, AsyncDisposable {
       });
     }
     const protocolVersion = req.headers.get(PROTOCOL_HEADER);
-    if (protocolVersion !== null && protocolVersion !== PROTOCOL_VERSION) {
-      return new Response(JSON.stringify({ error: "Unsupported MCP protocol version" }), {
+    if (protocolVersion !== null && !this._server._specs.has(protocolVersion)) {
+      // Modern clients recognise the JSON-RPC error and retry with a version
+      // from `supported`; legacy clients just see a 400.
+      const body = errorResponse(null, -32022, "Unsupported protocol version: " + protocolVersion, {
+        supported: this._server._specs.versions(),
+      });
+      return new Response(JSON.stringify(body), {
         status: 400,
         headers: { "content-type": JSON_CT },
       });

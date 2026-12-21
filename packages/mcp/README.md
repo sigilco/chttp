@@ -1,6 +1,6 @@
 # @chttp/mcp
 
-Model Context Protocol server (JSON-RPC 2.0, spec revision 2025-06-18) authored in the [scriptc](https://github.com/vercel-labs/scriptc)-compilable subset — the same source type-checks to a JS package and lowers into a native ELF with `scriptc build`. Zero runtime dependencies. Validation flows through the [Standard Schema](https://standardschema.dev) seam, so `@chttp/val`, valibot, zod, or any conforming validator works; JSON Schema emission flows through a tiny adapter you inject.
+Model Context Protocol server (JSON-RPC 2.0, spec revisions 2026-07-28 and 2025-06-18, dual-era) authored in the [scriptc](https://github.com/vercel-labs/scriptc)-compilable subset — the same source type-checks to a JS package and lowers into a native ELF with `scriptc build`. Zero runtime dependencies. Validation flows through the [Standard Schema](https://standardschema.dev) seam, so `@chttp/val`, valibot, zod, or any conforming validator works; JSON Schema emission flows through a tiny adapter you inject.
 
 ```ts
 import { Server, StreamableHttpTransport, tool } from "@chttp/mcp";
