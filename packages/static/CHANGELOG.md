@@ -1,5 +1,12 @@
 # @chttp/static
 
+## 0.7.0
+
+### Patch Changes
+
+- Updated dependencies:
+  - @chttp/router@0.7.0
+
 ## 0.6.0
 
 ### Patch Changes
