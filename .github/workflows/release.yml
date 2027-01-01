@@ -100,7 +100,7 @@ jobs:
           # else peers on router, unplugin also peers on val), then the
           # dependents. scripts/check-published-list.mjs fails CI if this
           # list drifts from versioning.fixed in pnpm-workspace.yaml.
-          for name in router val unplugin static ws stream html auth mcp; do
+          for name in router val unplugin static ws stream html auth mcp acp; do
             pkg="@chttp/$name"
             if npm view "$pkg@$VER" version >/dev/null 2>&1; then
               skipped="$skipped $pkg"; continue

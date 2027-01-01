@@ -17,6 +17,7 @@ GATES=(
   packages/static/gate.ts
   packages/auth/gate.ts
   packages/mcp/gate.ts
+  packages/acp/gate.ts
 )
 
 fail=0
