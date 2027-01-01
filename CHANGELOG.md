@@ -3,12 +3,18 @@
 ## Unreleased
 
 <!-- release:start -->
+## 0.8.0
+
+### Features
+
+- **@chttp/acp:** Initial release: ACP client (JSON-RPC 2.0, protocol version 1) in the scriptc subset - AcpClient over newline-delimited stdio with StdioTransport, bidirectional reverse-request dispatch (session/request_permission, fs/*, terminal/*, elicitation/create), capability negotiation helpers (buildClientCapabilities, agentSupports*), and JSON-RPC envelope helpers. ELF smoke drives a real agent over pipes: initialize, session/new, prompt with update notification and permission reverse-request, and cancellation.
+<!-- release:end -->
+
 ## 0.7.0
 
 ### Features
 
 - **@chttp/mcp:** Serve MCP spec 2026-07-28 next to 2025-06-18. Each revision is an adapter in `src/spec/`, and the new `spec` option (`"auto"`, a tag or a list) picks which are served. Modern requests get `server/discover`, `resultType`, cache hints and error -32022 for unsupported versions.
-<!-- release:end -->
 
 ## 0.6.0
 
