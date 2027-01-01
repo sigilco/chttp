@@ -37,6 +37,6 @@ versioning:
     - chttp-example-ws-echo
     - chttp-vite-fixture
   fixed:
-    - ["@chttp/router", "@chttp/val", "@chttp/unplugin", "@chttp/static", "@chttp/ws", "@chttp/stream", "@chttp/html", "@chttp/auth", "@chttp/mcp"]
+    - ["@chttp/router", "@chttp/val", "@chttp/unplugin", "@chttp/static", "@chttp/ws", "@chttp/stream", "@chttp/html", "@chttp/auth", "@chttp/mcp", "@chttp/acp"]
   changelog:
     storage: repository
