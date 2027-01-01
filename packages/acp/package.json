@@ -1,6 +1,6 @@
 {
   "name": "@chttp/acp",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Agent Client Protocol client (JSON-RPC 2.0 over stdio) for chttp apps, authored inside the scriptc compilable subset",
   "license": "Apache-2.0",
   "repository": {

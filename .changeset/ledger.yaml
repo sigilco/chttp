@@ -1,3 +1,7 @@
+"@chttp/acp@0.8.0":
+  dir: packages/acp
+  intents:
+    - early-dodos-dream
 "@chttp/auth@0.4.0":
   dir: packages/auth
   intents:
